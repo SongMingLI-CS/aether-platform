@@ -10,7 +10,7 @@
 	</parent>
 	<groupId>com.aether</groupId>
 	<artifactId>aether-backend</artifactId>
-	<version>0.0.1-SNAPSHOT</version>
+	<version>1.0.0-SNAPSHOT</version>
 	<name>aether-backend</name>
 	<description>aether-platform project for Spring Boot</description>
 	<url/>
