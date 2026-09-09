@@ -1537,6 +1537,33 @@ git tag -a v1.0.0 -m "Aether Platform V1.0"
 - 连接反馈（CONFIRMED/IGNORED）反哺发现阈值与理由生成（需重新审视「理由」质量线）。
 - 多用户/远程同步/插件系统。
 
+---
+
+## 11. 执行状态（feat/v1.0 分支，2026-09-09）
+
+| 里程碑 | 任务 | 状态 | 提交（节选） |
+| :--- | :--- | :--- | :--- |
+| M5 | T1 Outbox 可靠投递 | ✅ 实现+单测+真机冒烟 | `99d37a1` |
+| M5 | T2 索引维护 API | ✅ 实现+单测 | `e2ac420` |
+| M5 | T3 批量导入/导出 | ✅ 实现+单测+真机冒烟（幂等回灌） | `fea0222` |
+| M5 | T4 备份脚本/运维文档 | ✅ | `80061ce` |
+| M6 | T1 标题 | ✅ 实现+单测+真机验证 | `ae2edd9` |
+| M6 | T2 标签 | ✅ 实现+单测+真机验证 | `a3c3ff7` |
+| M6 | T3 ngram 全文检索 | ✅ 实现+单测+真机验证（中文/英文/降级） | `2346471` |
+| M7 | T1 CORS | ✅ 实现+切片测试 | `965b3d2` |
+| M7 | T2 Web 体验 | ✅ 实现+`npm run build` 通过 | `c45a6ba` |
+| M7 | T3/T4 Electron 托盘/通知闭环 | ✅ 代码完成+语法检查；⚠️ 手工清单待有图形环境验证 | `0f14748` |
+| M8 | T1 文档 | ✅ README / api_v1 / 链接 | — |
+| M8 | T2 版本与发布装配 | ✅ ping 版本/outbox、CHANGELOG、版本号 | — |
+| M8 | T3 冒烟+回归 | ✅ `scripts/smoke.sh` + 81 项单测全绿；⚠️ Testcontainers MySQL 集成测试待 CI/空闲主机执行 | — |
+
+**Rulings（执行期判令）**：
+1. Outbox `claimPending` 去掉 `FOR UPDATE SKIP LOCKED`（外层 relay 事务 + REQUIRES_NEW claim 会自锁），改乐观租约 + 幂等消费，单实例安全（见 §4.1/§7 M5-T1）。
+2. Testcontainers MySQL 集成测试在本机（空闲内存 ~3.6GB、多项目容器并跑）启动超时不可靠 → 本地门禁 = 全量单测 + 前端构建 + 对持久化 MySQL 的手工端到端冒烟；集成测试交由 CI（`.github/workflows/ci.yml`）。
+3. Electron 托盘/通知为图形交互，自动化不可达 → 按 M7-T3/T4 手工清单在目标平台验证后合入发布。
+4. 原子标签存储用 `@ElementCollection`（值对象）而非独立实体；本地规模可接受（见 §4.4）。
+
+
 
 
 

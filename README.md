@@ -4,7 +4,9 @@
 
 [![CI](https://github.com/SongMingLI-CS/aether-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/SongMingLI-CS/aether-platform/actions/workflows/ci.yml)
 
-> 当前进度：**V0.2 · 阶段 4（交付质量）已交付** —— 知识原子 CRUD + 主动连接发现 + Web 界面 + Docker Compose 一键起 / CI / Actuator 健康检查。并在其上补齐增强项：**连接状态流转 API**、**Ollama BGE + Qdrant 真实 provider**、**Electron 桌面弹窗**。规划详见 [`docs/improvement_plan_v0.2.md`](docs/improvement_plan_v0.2.md)。
+> 当前进度：**V1.0（feat/v1.0 里程碑）** —— 在 V0.2（Epic1-3 + 交付增强）之上补齐：可靠事件投递（Outbox）、向量索引维护、批量导入/导出、原子标题与标签、ngram 全文检索、Electron 托盘与通知闭环、CORS/桌面直连修复、备份与运维文档。任务拆解与验收清单见 [`docs/improvement_plan_v1.0.md`](docs/improvement_plan_v1.0.md)。
+>
+> 本机全量验证说明：后端单元测试 81+ 项与前端 `npm run build` 已本地跑通；Testcontainers MySQL 集成测试（Outbox/全文检索等）建议在 CI 或空闲主机执行（本机高负载时容器初始化超时）。快速冒烟：`bash scripts/smoke.sh`（需后端已在运行）。
 
 ## ✨ 功能路线（对齐需求蓝图）
 
@@ -176,6 +178,9 @@ npm run build      # 类型检查 + 生产构建 → dist/
 - [`docs/product_requirements_v0.1.md`](docs/product_requirements_v0.1.md) —— V0.1 需求蓝图
 - [`docs/db_schema_v0.1.md`](docs/db_schema_v0.1.md) —— V0.1 数据库设计
 - [`docs/improvement_plan_v0.2.md`](docs/improvement_plan_v0.2.md) —— 完善方案与任务拆解
-- [`docs/api_v0.2.md`](docs/api_v0.2.md) —— API 速查（统一响应 / 错误码 / SSE 推送格式）
+- [`docs/improvement_plan_v1.0.md`](docs/improvement_plan_v1.0.md) —— V1.0 方案与任务拆解
+- [`docs/api_v0.2.md`](docs/api_v0.2.md) —— API 速查（V0.2 快照）
+- [`docs/api_v1.md`](docs/api_v1.md) —— API 速查（V1.0，合并版）
+- [`docs/ops_backup_restore.md`](docs/ops_backup_restore.md) —— 备份恢复与 Outbox 运维
 - [`docs/macos-signing.md`](docs/macos-signing.md) —— macOS 代码签名与公证
 
