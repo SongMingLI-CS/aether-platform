@@ -3,6 +3,8 @@ package com.aether.aether_backend.domain;
 // Imports
 import jakarta.persistence.*;
 import java.time.Instant;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import org.hibernate.annotations.SQLDelete;
 import org.hibernate.annotations.SQLRestriction;
 
@@ -38,6 +40,12 @@ public class KnowledgeAtom {
     // V1.0 (G4): optional short title for readability & search (blank = null).
     @Column(length = 200)
     private String title;
+
+    // V1.0 (G5): tags are an owned value collection over t_atom_tag.
+    @ElementCollection(fetch = FetchType.EAGER)
+    @CollectionTable(name = "t_atom_tag", joinColumns = @JoinColumn(name = "atom_id"))
+    @Column(name = "tag_name", length = 32, nullable = false)
+    private Set<String> tags = new LinkedHashSet<>();
 
     // UTC instants: no ambiguity across timezones
     @Column(nullable = false)
@@ -93,6 +101,7 @@ public class KnowledgeAtom {
         this.contentText = builder.contentText;
         this.contentType = builder.contentType;
         this.title = builder.title;
+        this.tags = builder.tags == null ? new LinkedHashSet<>() : builder.tags;
         // id, createdAt, updatedAt, isDeleted 将被 "JPA" 和 "@PrePersist" 自动管理
     }
 
@@ -102,8 +111,9 @@ public class KnowledgeAtom {
         private final String contentText;
         private final ContentType contentType;
 
-        // "可选" 字段 (V1.0: title; tags 在后续迭代接入)
+        // "可选" 字段 (V1.0: title; tags)
         private String title;
+        private Set<String> tags;
 
         public Builder(String contentText, ContentType contentType) {
             // 在Builder的"构造器"中"强制"所有"必填"参数
@@ -116,6 +126,11 @@ public class KnowledgeAtom {
 
         public Builder title(String title) {
             this.title = title;
+            return this;
+        }
+
+        public Builder tags(Set<String> tags) {
+            this.tags = tags == null ? new LinkedHashSet<>() : new LinkedHashSet<>(tags);
             return this;
         }
 
@@ -159,6 +174,14 @@ public class KnowledgeAtom {
 
     public void setTitle(String title) {
         this.title = title;
+    }
+
+    public Set<String> getTags() {
+        return tags;
+    }
+
+    public void setTags(Set<String> tags) {
+        this.tags = tags == null ? new LinkedHashSet<>() : tags;
     }
 
     public Instant getCreatedAt() {

@@ -1,5 +1,7 @@
 package com.aether.aether_backend.repository;
 
+import java.util.List;
+
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -21,15 +23,24 @@ public interface KnowledgeAtomRepository extends JpaRepository<KnowledgeAtom, Lo
     boolean existsByContentText(String contentText);
 
     /**
-     * Paginated search with optional filters. Deleted rows are excluded by the
-     * entity-level @SQLRestriction.
+     * LIKE-based fallback search (used directly for short/single-char keywords
+     * and by the search engine whenever fulltext is disabled or returns 0 hits).
+     * Matches title OR body and supports optional contentType/tag filters.
      */
     @Query("""
             select a from KnowledgeAtom a
             where (:contentType is null or a.contentType = :contentType)
-              and (:keyword is null or lower(a.contentText) like lower(concat('%', :keyword, '%')))
+              and (:tag is null or :tag member of a.tags)
+              and (:keyword is null
+                   or lower(a.title) like lower(concat('%', :keyword, '%'))
+                   or lower(a.contentText) like lower(concat('%', :keyword, '%')))
             """)
-    Page<KnowledgeAtom> search(@Param("contentType") ContentType contentType,
-                               @Param("keyword") String keyword,
-                               Pageable pageable);
+    Page<KnowledgeAtom> searchLike(@Param("contentType") ContentType contentType,
+                                   @Param("tag") String tag,
+                                   @Param("keyword") String keyword,
+                                   Pageable pageable);
+
+    /** All tag names carried by non-deleted atoms (aggregated in the service). */
+    @Query("select t from KnowledgeAtom a join a.tags t")
+    List<String> findAllTagNames();
 }

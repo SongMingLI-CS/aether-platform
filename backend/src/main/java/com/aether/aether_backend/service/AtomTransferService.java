@@ -44,7 +44,7 @@ public class AtomTransferService {
         List<AtomTransferItem> items = new ArrayList<>(atoms.size());
         for (KnowledgeAtom atom : atoms) {
             items.add(new AtomTransferItem(atom.getTitle(), atom.getContentType(),
-                    atom.getContentText(), List.of(), atom.getCreatedAt()));
+                    atom.getContentText(), new ArrayList<>(atom.getTags()), atom.getCreatedAt()));
         }
         return new AtomExportFile("1.0", Instant.now(), items.size(), items);
     }
@@ -73,9 +73,7 @@ public class AtomTransferService {
                     continue;
                 }
                 ContentType type = item.contentType() == null ? ContentType.TEXT : item.contentType();
-                // title/tags round-trip: title applied now; tags applied in M6-T2
-                // (schemaVersion=1.0 JSON is stable from day one).
-                atomService.create(new AtomCreateRequest(item.contentText(), type, item.title()));
+                atomService.create(new AtomCreateRequest(item.contentText(), type, item.title(), item.tags()));
                 created++;
             } catch (RuntimeException ex) {
                 errors.add(new ImportError(i, ex.getMessage()));

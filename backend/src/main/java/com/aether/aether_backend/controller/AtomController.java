@@ -69,14 +69,15 @@ public class AtomController {
                 .body(Result.ok(AtomResponse.from(created)));
     }
 
-    @Operation(summary = "分页查询知识原子", description = "支持 contentType 过滤与 keyword 关键词搜索")
+    @Operation(summary = "分页查询知识原子", description = "支持 contentType / keyword / tag 过滤")
     @GetMapping
     public Result<PageResult<AtomResponse>> list(
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size,
             @RequestParam(required = false) ContentType contentType,
-            @RequestParam(required = false) String keyword) {
-        return Result.ok(service.list(page, size, contentType, keyword));
+            @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) String tag) {
+        return Result.ok(service.list(page, size, contentType, keyword, tag));
     }
 
     @Operation(summary = "查询知识原子详情")

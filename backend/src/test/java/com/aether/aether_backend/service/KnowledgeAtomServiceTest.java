@@ -74,16 +74,16 @@ class KnowledgeAtomServiceTest {
     void list_delegatesWithClampedPageSizeAndOptionalFilters() {
         KnowledgeAtom atom = new KnowledgeAtom.Builder("alpha", ContentType.TEXT).build();
         Pageable pageable = PageRequest.of(1, PageUtil.MAX_PAGE_SIZE);
-        when(repository.search(ContentType.TEXT, "alp", pageable))
+        when(repository.searchLike(ContentType.TEXT, null, "alp", pageable))
                 .thenReturn(new PageImpl<>(java.util.List.of(atom), pageable, 200L));
 
-        PageResult<AtomResponse> result = service.list(1, 500, ContentType.TEXT, "  alp  ");
+        PageResult<AtomResponse> result = service.list(1, 500, ContentType.TEXT, "  alp  ", null);
 
         assertThat(result.totalElements()).isEqualTo(200);
         assertThat(result.page()).isEqualTo(1);
         assertThat(result.content()).hasSize(1);
         assertThat(result.content().get(0).contentText()).isEqualTo("alpha");
-        verify(repository).search(ContentType.TEXT, "alp", pageable);
+        verify(repository).searchLike(ContentType.TEXT, null, "alp", pageable);
     }
 
     @Test
@@ -195,5 +195,51 @@ class KnowledgeAtomServiceTest {
         verify(outboxRepository).save(argThat(
                 e -> e.getEventType() == OutboxEventType.DELETED
                         && e.getAggregateId().equals(1L)));
+    }
+
+    @Test
+    void create_withTags_normalizesAndStores() {
+        when(repository.save(any(KnowledgeAtom.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        service.create(new AtomCreateRequest("hello", ContentType.TEXT, null,
+                java.util.List.of(" 后端 ", "", "后端", "Java")));
+
+        verify(repository).save(argThat(a ->
+                a.getTags().equals(new java.util.LinkedHashSet<>(java.util.List.of("后端", "Java")))));
+    }
+
+    @Test
+    void update_tagsReplacesWholeSet() {
+        KnowledgeAtom atom = new KnowledgeAtom.Builder("orig", ContentType.TEXT).build();
+        atom.setTags(new java.util.LinkedHashSet<>(java.util.List.of("old-tag")));
+        when(repository.findById(1L)).thenReturn(Optional.of(atom));
+        when(repository.save(any(KnowledgeAtom.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        service.update(1L, new AtomUpdateRequest(null, null, null, java.util.List.of("new-tag")));
+
+        verify(repository).save(argThat(saved ->
+                saved.getTags().equals(new java.util.LinkedHashSet<>(java.util.List.of("new-tag")))));
+    }
+
+    @Test
+    void update_tagsOnly_doesNotWriteOutbox() {
+        KnowledgeAtom atom = new KnowledgeAtom.Builder("orig", ContentType.TEXT).build();
+        when(repository.findById(1L)).thenReturn(Optional.of(atom));
+        when(repository.save(any(KnowledgeAtom.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        service.update(1L, new AtomUpdateRequest(null, null, null, java.util.List.of("x")));
+
+        verify(outboxRepository, never()).save(any(OutboxEvent.class));
+    }
+
+    @Test
+    void list_byTag_passesTagThrough() {
+        when(repository.searchLike(ContentType.TEXT, "后端", null,
+                PageRequest.of(0, PageUtil.DEFAULT_PAGE_SIZE)))
+                .thenReturn(new PageImpl<>(java.util.List.of(), PageRequest.of(0, 20), 0L));
+
+        service.list(0, 20, ContentType.TEXT, null, "后端");
+
+        verify(repository).searchLike(ContentType.TEXT, "后端", null, PageRequest.of(0, 20));
     }
 }

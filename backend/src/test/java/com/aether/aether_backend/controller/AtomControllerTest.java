@@ -85,7 +85,7 @@ class AtomControllerTest {
 
     @Test
     void list_returnsPageInsideEnvelope() throws Exception {
-        when(service.list(eq(0), eq(20), eq(null), eq(null)))
+        when(service.list(eq(0), eq(20), eq(null), eq(null), eq(null)))
                 .thenReturn(new PageResult<>(1, 1, 0, 20, List.of(AtomResponse.from(atom(7L, "foo")))));
 
         mockMvc.perform(get("/api/v1/atoms"))

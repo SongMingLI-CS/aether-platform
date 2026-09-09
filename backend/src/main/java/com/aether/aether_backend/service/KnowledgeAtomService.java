@@ -1,5 +1,12 @@
 package com.aether.aether_backend.service;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
@@ -16,7 +23,9 @@ import com.aether.aether_backend.domain.OutboxEvent;
 import com.aether.aether_backend.domain.OutboxEventType;
 import com.aether.aether_backend.dto.AtomCreateRequest;
 import com.aether.aether_backend.dto.AtomResponse;
+import com.aether.aether_backend.dto.AtomTags;
 import com.aether.aether_backend.dto.AtomUpdateRequest;
+import com.aether.aether_backend.dto.TagCount;
 import com.aether.aether_backend.repository.KnowledgeAtomRepository;
 import com.aether.aether_backend.repository.OutboxEventRepository;
 
@@ -41,9 +50,12 @@ public class KnowledgeAtomService {
 
     @Transactional
     public KnowledgeAtom create(AtomCreateRequest request) {
-        KnowledgeAtom atom = new KnowledgeAtom.Builder(request.contentText(), request.contentType())
-                .title(normalizeTitle(request.title()))
-                .build();
+        KnowledgeAtom.Builder builder = new KnowledgeAtom.Builder(request.contentText(), request.contentType())
+                .title(normalizeTitle(request.title()));
+        if (request.tags() != null) {
+            builder.tags(new LinkedHashSet<>(AtomTags.normalize(request.tags())));
+        }
+        KnowledgeAtom atom = builder.build();
         KnowledgeAtom saved = repository.save(atom);
         outboxRepository.save(new OutboxEvent(saved.getId(), OutboxEventType.CREATED,
                 "{\"atomId\":" + saved.getId() + "}"));
@@ -62,11 +74,36 @@ public class KnowledgeAtomService {
     }
 
     @Transactional(readOnly = true)
-    public PageResult<AtomResponse> list(int page, int size, ContentType contentType, String keyword) {
+    public PageResult<AtomResponse> list(int page, int size, ContentType contentType,
+                                         String keyword, String tag) {
         Pageable pageable = PageRequest.of(Math.max(page, 0), PageUtil.clampSize(size));
         String normalizedKeyword = StringUtils.hasText(keyword) ? keyword.trim() : null;
-        return PageResult.from(
-                repository.search(contentType, normalizedKeyword, pageable), AtomResponse::from);
+        String normalizedTag = StringUtils.hasText(tag) ? tag.trim() : null;
+        // M6-T2: LIKE-based search with tag/title filters. The fulltext engine
+        // replaces/falls back to this channel in M6-T3.
+        return PageResult.from(repository.searchLike(contentType, normalizedTag, normalizedKeyword, pageable),
+                AtomResponse::from);
+    }
+
+    @Transactional(readOnly = true)
+    public PageResult<TagCount> listTags(int page, int size) {
+        Map<String, Long> counts = new LinkedHashMap<>();
+        for (String tagName : repository.findAllTagNames()) {
+            counts.merge(tagName, 1L, Long::sum);
+        }
+        List<TagCount> all = counts.entrySet().stream()
+                .map(e -> new TagCount(e.getKey(), e.getValue()))
+                .sorted(Comparator.comparingLong(TagCount::count).reversed()
+                        .thenComparing(TagCount::name))
+                .toList();
+        int pageNumber = Math.max(page, 0);
+        int pageSize = PageUtil.clampSize(size);
+        int total = all.size();
+        int totalPages = total == 0 ? 0 : (total + pageSize - 1) / pageSize;
+        int from = Math.min(pageNumber * pageSize, total);
+        int to = Math.min(from + pageSize, total);
+        List<TagCount> content = from >= total ? List.of() : new ArrayList<>(all.subList(from, to));
+        return new PageResult<>(total, totalPages, pageNumber, pageSize, content);
     }
 
     @Transactional
@@ -88,6 +125,9 @@ public class KnowledgeAtomService {
         }
         if (request.title() != null) {
             atom.setTitle(normalizeTitle(request.title())); // blank -> clear
+        }
+        if (request.tags() != null) {
+            atom.setTags(new LinkedHashSet<>(AtomTags.normalize(request.tags()))); // whole-set replace
         }
         KnowledgeAtom saved = repository.save(atom);
         if (contentChanged) {
