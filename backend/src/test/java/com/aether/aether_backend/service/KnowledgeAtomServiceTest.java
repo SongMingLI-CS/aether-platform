@@ -3,6 +3,7 @@ package com.aether.aether_backend.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -14,7 +15,6 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -24,13 +24,13 @@ import com.aether.aether_backend.common.api.PageUtil;
 import com.aether.aether_backend.common.exception.BusinessException;
 import com.aether.aether_backend.domain.ContentType;
 import com.aether.aether_backend.domain.KnowledgeAtom;
-import com.aether.aether_backend.domain.event.AtomCreatedEvent;
-import com.aether.aether_backend.domain.event.AtomDeletedEvent;
-import com.aether.aether_backend.domain.event.AtomUpdatedEvent;
+import com.aether.aether_backend.domain.OutboxEvent;
+import com.aether.aether_backend.domain.OutboxEventType;
 import com.aether.aether_backend.dto.AtomCreateRequest;
 import com.aether.aether_backend.dto.AtomResponse;
 import com.aether.aether_backend.dto.AtomUpdateRequest;
 import com.aether.aether_backend.repository.KnowledgeAtomRepository;
+import com.aether.aether_backend.repository.OutboxEventRepository;
 
 @ExtendWith(MockitoExtension.class)
 class KnowledgeAtomServiceTest {
@@ -39,13 +39,13 @@ class KnowledgeAtomServiceTest {
     private KnowledgeAtomRepository repository;
 
     @Mock
-    private ApplicationEventPublisher eventPublisher;
+    private OutboxEventRepository outboxRepository;
 
     @InjectMocks
     private KnowledgeAtomService service;
 
     @Test
-    void create_usesBuilderPersistsAndPublishesEvent() {
+    void create_usesBuilderPersistsAndWritesCreatedOutboxRow() {
         when(repository.save(any(KnowledgeAtom.class))).thenAnswer(inv -> inv.getArgument(0));
 
         KnowledgeAtom saved = service.create(new AtomCreateRequest("hello world", ContentType.TEXT));
@@ -55,7 +55,10 @@ class KnowledgeAtomServiceTest {
         // isDeleted / createdAt are filled by JPA lifecycle callbacks (@PrePersist),
         // which are exercised in the integration tests, not with a mocked repository.
         verify(repository).save(any(KnowledgeAtom.class));
-        verify(eventPublisher).publishEvent(any(AtomCreatedEvent.class));
+        verify(outboxRepository).save(argThat(
+                e -> e.getEventType() == OutboxEventType.CREATED
+                        && e.getAggregateType().equals("ATOM")
+                        && e.getStatus().name().equals("PENDING")));
     }
 
     @Test
@@ -115,7 +118,7 @@ class KnowledgeAtomServiceTest {
     }
 
     @Test
-    void update_contentChanged_publishesUpdatedEvent() {
+    void update_contentChanged_writesUpdatedOutboxRow() {
         KnowledgeAtom atom = new KnowledgeAtom.Builder("orig", ContentType.TEXT).build();
         atom.setId(7L);
         when(repository.findById(7L)).thenReturn(Optional.of(atom));
@@ -123,11 +126,13 @@ class KnowledgeAtomServiceTest {
 
         service.update(7L, new AtomUpdateRequest("changed", null));
 
-        verify(eventPublisher).publishEvent(any(AtomUpdatedEvent.class));
+        verify(outboxRepository).save(argThat(
+                e -> e.getEventType() == OutboxEventType.UPDATED
+                        && e.getAggregateId().equals(7L)));
     }
 
     @Test
-    void update_contentTypeOnly_doesNotPublishUpdatedEvent() {
+    void update_contentTypeOnly_doesNotWriteOutbox() {
         KnowledgeAtom atom = new KnowledgeAtom.Builder("orig", ContentType.TEXT).build();
         atom.setId(7L);
         when(repository.findById(7L)).thenReturn(Optional.of(atom));
@@ -135,17 +140,19 @@ class KnowledgeAtomServiceTest {
 
         service.update(7L, new AtomUpdateRequest(null, ContentType.MARKDOWN));
 
-        verify(eventPublisher, never()).publishEvent(any(AtomUpdatedEvent.class));
+        verify(outboxRepository, never()).save(any(OutboxEvent.class));
     }
 
     @Test
-    void delete_publishesDeletedEvent() {
+    void delete_writesDeletedOutboxRow() {
         KnowledgeAtom atom = new KnowledgeAtom.Builder("x", ContentType.TEXT).build();
         when(repository.findById(1L)).thenReturn(Optional.of(atom));
 
         service.delete(1L);
 
         verify(repository).delete(atom);
-        verify(eventPublisher).publishEvent(any(AtomDeletedEvent.class));
+        verify(outboxRepository).save(argThat(
+                e -> e.getEventType() == OutboxEventType.DELETED
+                        && e.getAggregateId().equals(1L)));
     }
 }

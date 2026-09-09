@@ -1,6 +1,5 @@
 package com.aether.aether_backend.service;
 
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
@@ -13,37 +12,39 @@ import com.aether.aether_backend.common.exception.BusinessException;
 import com.aether.aether_backend.common.exception.ErrorCode;
 import com.aether.aether_backend.domain.ContentType;
 import com.aether.aether_backend.domain.KnowledgeAtom;
-import com.aether.aether_backend.domain.event.AtomCreatedEvent;
-import com.aether.aether_backend.domain.event.AtomDeletedEvent;
-import com.aether.aether_backend.domain.event.AtomUpdatedEvent;
+import com.aether.aether_backend.domain.OutboxEvent;
+import com.aether.aether_backend.domain.OutboxEventType;
 import com.aether.aether_backend.dto.AtomCreateRequest;
 import com.aether.aether_backend.dto.AtomResponse;
 import com.aether.aether_backend.dto.AtomUpdateRequest;
 import com.aether.aether_backend.repository.KnowledgeAtomRepository;
+import com.aether.aether_backend.repository.OutboxEventRepository;
 
 /**
  * Knowledge atom domain service. Creation is always done through the Builder
  * (CTO requirement); deletion is logical (see {@code @SQLDelete} on the entity).
- * A newly created atom raises an {@link AtomCreatedEvent} that Epic 2's
- * proactive connection discovery will consume.
+ * Every content mutation writes an {@link OutboxEvent} row in the SAME
+ * transaction, which {@link OutboxRelay} later dispatches to Epic 2's
+ * connection discovery — reliable across process restarts.
  */
 @Service
 public class KnowledgeAtomService {
 
     private final KnowledgeAtomRepository repository;
-    private final ApplicationEventPublisher eventPublisher;
+    private final OutboxEventRepository outboxRepository;
 
     public KnowledgeAtomService(KnowledgeAtomRepository repository,
-                                ApplicationEventPublisher eventPublisher) {
+                                OutboxEventRepository outboxRepository) {
         this.repository = repository;
-        this.eventPublisher = eventPublisher;
+        this.outboxRepository = outboxRepository;
     }
 
     @Transactional
     public KnowledgeAtom create(AtomCreateRequest request) {
         KnowledgeAtom atom = new KnowledgeAtom.Builder(request.contentText(), request.contentType()).build();
         KnowledgeAtom saved = repository.save(atom);
-        eventPublisher.publishEvent(new AtomCreatedEvent(saved.getId()));
+        outboxRepository.save(new OutboxEvent(saved.getId(), OutboxEventType.CREATED,
+                "{\"atomId\":" + saved.getId() + "}"));
         return saved;
     }
 
@@ -81,7 +82,8 @@ public class KnowledgeAtomService {
         }
         KnowledgeAtom saved = repository.save(atom);
         if (contentChanged) {
-            eventPublisher.publishEvent(new AtomUpdatedEvent(saved.getId()));
+            outboxRepository.save(new OutboxEvent(saved.getId(), OutboxEventType.UPDATED,
+                    "{\"atomId\":" + saved.getId() + "}"));
         }
         return saved;
     }
@@ -90,6 +92,7 @@ public class KnowledgeAtomService {
     public void delete(long id) {
         KnowledgeAtom atom = getById(id);
         repository.delete(atom); // logical delete via @SQLDelete
-        eventPublisher.publishEvent(new AtomDeletedEvent(id));
+        outboxRepository.save(new OutboxEvent(id, OutboxEventType.DELETED,
+                "{\"atomId\":" + id + "}"));
     }
 }

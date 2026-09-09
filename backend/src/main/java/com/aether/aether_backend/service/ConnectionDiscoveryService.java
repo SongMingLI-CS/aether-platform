@@ -6,17 +6,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.event.TransactionPhase;
-import org.springframework.transaction.event.TransactionalEventListener;
 
 import com.aether.aether_backend.domain.ConnectionStatus;
 import com.aether.aether_backend.domain.KnowledgeAtom;
 import com.aether.aether_backend.domain.KnowledgeConnection;
-import com.aether.aether_backend.domain.event.AtomCreatedEvent;
-import com.aether.aether_backend.domain.event.AtomDeletedEvent;
-import com.aether.aether_backend.domain.event.AtomUpdatedEvent;
 import com.aether.aether_backend.domain.event.ConnectionDiscoveredEvent;
 import com.aether.aether_backend.dto.ConnectionResponse;
 import com.aether.aether_backend.repository.KnowledgeAtomRepository;
@@ -64,28 +58,20 @@ public class ConnectionDiscoveryService {
         this.eventPublisher = eventPublisher;
     }
 
-    @Async
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-    public void onAtomCreated(AtomCreatedEvent event) {
-        processAtom(event.atomId());
-    }
-
-    @Async
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-    public void onAtomUpdated(AtomUpdatedEvent event) {
-        processAtom(event.atomId());
-    }
-
-    @Async
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-    public void onAtomDeleted(AtomDeletedEvent event) {
-        vectorStore.remove(event.atomId());
-        log.info(">>> Discovery: atom {} removed from vector store.", event.atomId());
+    /**
+     * Removes an atom's vector from the index. Called by the outbox relay when
+     * a DELETED atom event is dispatched; previously an in-memory
+     * {@code AtomDeletedEvent} listener, now part of the reliable outbox path.
+     */
+    public void removeFromIndex(long atomId) {
+        vectorStore.remove(atomId);
+        log.info(">>> Discovery: atom {} removed from vector store.", atomId);
     }
 
     /**
      * Embeds + indexes the atom and searches for similar existing atoms.
-     * Kept public (non-event path) so tests and batch jobs can run it directly.
+     * Kept public (non-event path) so the outbox relay, tests and batch jobs
+     * can run it directly.
      */
     public void processAtom(long atomId) {
         KnowledgeAtom atom = atomRepository.findById(atomId).orElse(null);

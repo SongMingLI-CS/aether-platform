@@ -24,7 +24,6 @@ import com.aether.aether_backend.domain.ConnectionStatus;
 import com.aether.aether_backend.domain.ContentType;
 import com.aether.aether_backend.domain.KnowledgeAtom;
 import com.aether.aether_backend.domain.KnowledgeConnection;
-import com.aether.aether_backend.domain.event.AtomDeletedEvent;
 import com.aether.aether_backend.domain.event.ConnectionDiscoveredEvent;
 import com.aether.aether_backend.repository.KnowledgeAtomRepository;
 import com.aether.aether_backend.repository.KnowledgeConnectionRepository;
@@ -139,8 +138,8 @@ class ConnectionDiscoveryServiceTest {
     }
 
     @Test
-    void onAtomDeleted_removesVectorFromStore() {
-        discoveryService.onAtomDeleted(new AtomDeletedEvent(5L));
+    void removeFromIndex_removesVectorFromStore() {
+        discoveryService.removeFromIndex(5L);
 
         verify(vectorStore).remove(5L);
     }
