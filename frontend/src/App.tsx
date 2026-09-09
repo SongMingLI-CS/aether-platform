@@ -11,6 +11,13 @@ export default function App() {
   const [ping, setPing] = useState<string | null>(null)
   const [tab, setTab] = useState<Tab>('atoms')
   const [focusAtomId, setFocusAtomId] = useState<number | null>(null)
+  const [autoOpen, setAutoOpen] = useState(false)
+  const hasDesktopBridge = typeof window.aether !== 'undefined' && !!window.aether
+
+  useEffect(() => {
+    if (!hasDesktopBridge) return
+    window.aether?.getOpenAtLogin?.().then(setAutoOpen).catch(() => setAutoOpen(false))
+  }, [hasDesktopBridge])
 
   useEffect(() => {
     fetch('/api/ping')
@@ -58,6 +65,20 @@ export default function App() {
           <h1>Aether Platform</h1>
           <p className="subtitle">本地优先 · 知识原子 · 主动连接发现</p>
         </div>
+        {hasDesktopBridge && (
+          <label className="status" style={{ marginRight: 14, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={autoOpen}
+              onChange={(e) => {
+                const next = e.target.checked
+                setAutoOpen(next)
+                window.aether?.setOpenAtLogin?.(next)
+              }}
+            />
+            开机自启
+          </label>
+        )}
         <div className="status" aria-live="polite">
           <span className={state === 'online' ? 'dot ok' : state === 'loading' ? 'dot pending' : 'dot bad'} />
           <span>
