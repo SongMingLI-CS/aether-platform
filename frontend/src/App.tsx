@@ -10,6 +10,7 @@ export default function App() {
   const [state, setState] = useState<BackendState>('loading')
   const [ping, setPing] = useState<string | null>(null)
   const [tab, setTab] = useState<Tab>('atoms')
+  const [focusAtomId, setFocusAtomId] = useState<number | null>(null)
 
   useEffect(() => {
     fetch('/api/ping')
@@ -19,6 +20,35 @@ export default function App() {
         setState(data.code === 0 ? 'online' : 'offline')
       })
       .catch(() => setState('offline'))
+  }, [])
+
+  // Hash routing (#atom-<id> / #connections) plus Electron deep links.
+  useEffect(() => {
+    const applyHash = () => {
+      const match = /^#atom-(\d+)$/.exec(window.location.hash)
+      if (match) {
+        setTab('atoms')
+        setFocusAtomId(Number(match[1]))
+      } else if (window.location.hash === '#connections') {
+        setTab('connections')
+      }
+    }
+    applyHash()
+    window.addEventListener('hashchange', applyHash)
+
+    // Electron main process navigation (notification/tray clicks, M7-T3/T4).
+    const unsubscribe = window.aether?.onNavigate?.((payload) => {
+      if (payload.kind === 'atom') {
+        setTab('atoms')
+        setFocusAtomId(payload.atomId ?? null)
+      } else if (payload.kind === 'connections') {
+        setTab('connections')
+      }
+    })
+    return () => {
+      window.removeEventListener('hashchange', applyHash)
+      unsubscribe?.()
+    }
   }, [])
 
   return (
@@ -47,8 +77,11 @@ export default function App() {
         </button>
       </nav>
 
-      {tab === 'atoms' ? <AtomsView /> : <ConnectionsView />}
+      {tab === 'atoms' ? (
+        <AtomsView focusAtomId={focusAtomId} onFocusHandled={() => setFocusAtomId(null)} />
+      ) : (
+        <ConnectionsView />
+      )}
     </main>
   )
 }
-

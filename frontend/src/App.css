@@ -255,3 +255,20 @@ h1 {
   .error { background: #2d1618; }
 }
 
+
+.atom-title {
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+a.snippet {
+  color: inherit;
+  cursor: pointer;
+  text-decoration: none;
+  border-bottom: 1px dashed #888;
+}
+
+a.snippet:hover {
+  color: #7c9cff;
+}
+

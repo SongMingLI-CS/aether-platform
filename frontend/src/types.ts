@@ -19,11 +19,13 @@ export interface PageResult<T> {
 
 export interface AtomResponse {
   id: number
+  title: string | null
   contentText: string
   contentType: ContentType
   createdAt: string
   updatedAt: string
   version: number
+  tags: string[]
 }
 
 export interface ConnectionResponse {
@@ -37,3 +39,24 @@ export interface ConnectionResponse {
   reason: string
   createdAt: string
 }
+
+export interface TagCount {
+  name: string
+  count: number
+}
+
+export interface AtomImportItem {
+  title?: string | null
+  contentType?: ContentType
+  contentText: string
+  tags?: string[]
+  createdAt?: string
+}
+
+export interface AtomImportSummary {
+  total: number
+  created: number
+  skippedDuplicate: number
+  errors: { index: number; message: string }[]
+}
+

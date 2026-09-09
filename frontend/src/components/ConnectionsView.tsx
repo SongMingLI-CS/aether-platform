@@ -70,9 +70,21 @@ export default function ConnectionsView() {
               <div className="conn">
                 <span className="badge sim">{(c.similarity * 100).toFixed(1)}%</span>
                 <span>
-                  <strong>{c.sourceText}</strong>
+                  <a
+                    className="snippet"
+                    href={`#atom-${c.sourceAtomId}`}
+                    onClick={() => (window.location.hash = `#atom-${c.sourceAtomId}`)}
+                  >
+                    {c.sourceText}
+                  </a>
                   <span className="arrow"> → </span>
-                  <strong>{c.targetText}</strong>
+                  <a
+                    className="snippet"
+                    href={`#atom-${c.targetAtomId}`}
+                    onClick={() => (window.location.hash = `#atom-${c.targetAtomId}`)}
+                  >
+                    {c.targetText}
+                  </a>
                 </span>
                 <span className="badge">{c.status}</span>
               </div>
