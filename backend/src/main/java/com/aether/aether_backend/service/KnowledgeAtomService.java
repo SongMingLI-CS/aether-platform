@@ -6,7 +6,11 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.stream.Collectors;
 
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
@@ -41,6 +45,11 @@ public class KnowledgeAtomService {
 
     private final KnowledgeAtomRepository repository;
     private final OutboxEventRepository outboxRepository;
+
+    // M6-T3: "fulltext" (ngram index, automatic LIKE fallback) or "like".
+    // Field-injected so Mockito unit tests keep the two-arg constructor.
+    @Value("${aether.search.engine:fulltext}")
+    private String searchEngine;
 
     public KnowledgeAtomService(KnowledgeAtomRepository repository,
                                 OutboxEventRepository outboxRepository) {
@@ -79,10 +88,43 @@ public class KnowledgeAtomService {
         Pageable pageable = PageRequest.of(Math.max(page, 0), PageUtil.clampSize(size));
         String normalizedKeyword = StringUtils.hasText(keyword) ? keyword.trim() : null;
         String normalizedTag = StringUtils.hasText(tag) ? tag.trim() : null;
-        // M6-T2: LIKE-based search with tag/title filters. The fulltext engine
-        // replaces/falls back to this channel in M6-T3.
-        return PageResult.from(repository.searchLike(contentType, normalizedTag, normalizedKeyword, pageable),
+        return search(contentType, normalizedTag, normalizedKeyword, pageable);
+    }
+
+    private PageResult<AtomResponse> search(ContentType contentType, String tag,
+                                            String keyword, Pageable pageable) {
+        boolean fulltextOn = !"like".equalsIgnoreCase(searchEngine) // null-safe: default fulltext
+                && SearchQuerySupport.buildBooleanKeyword(keyword).isPresent();
+        if (!fulltextOn) {
+            return searchLike(contentType, tag, keyword, pageable);
+        }
+        Page<Long> idPage = repository.searchFulltext(
+                contentType == null ? null : contentType.name(), tag,
+                SearchQuerySupport.buildBooleanKeyword(keyword).get(), pageable);
+        if (idPage.isEmpty()) {
+            // 0 hits: fall back to LIKE (e.g. keyword only present in a title,
+            // or single bigram segments that the index could not tokenize).
+            return searchLike(contentType, tag, keyword, pageable);
+        }
+        return mapByIds(idPage);
+    }
+
+    private PageResult<AtomResponse> searchLike(ContentType contentType, String tag,
+                                                String keyword, Pageable pageable) {
+        return PageResult.from(repository.searchLike(contentType, tag, keyword, pageable),
                 AtomResponse::from);
+    }
+
+    /** Loads entities for the id page and returns them in the ranking order. */
+    private PageResult<AtomResponse> mapByIds(Page<Long> idPage) {
+        Map<Long, KnowledgeAtom> byId = repository.findAllById(idPage.getContent()).stream()
+                .collect(Collectors.toMap(KnowledgeAtom::getId, a -> a));
+        List<AtomResponse> ordered = idPage.getContent().stream()
+                .map(byId::get).filter(Objects::nonNull)
+                .map(AtomResponse::from)
+                .toList();
+        return new PageResult<>(idPage.getTotalElements(), idPage.getTotalPages(),
+                idPage.getNumber(), idPage.getSize(), ordered);
     }
 
     @Transactional(readOnly = true)

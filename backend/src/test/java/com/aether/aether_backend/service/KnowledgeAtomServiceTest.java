@@ -15,6 +15,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -74,16 +75,62 @@ class KnowledgeAtomServiceTest {
     void list_delegatesWithClampedPageSizeAndOptionalFilters() {
         KnowledgeAtom atom = new KnowledgeAtom.Builder("alpha", ContentType.TEXT).build();
         Pageable pageable = PageRequest.of(1, PageUtil.MAX_PAGE_SIZE);
-        when(repository.searchLike(ContentType.TEXT, null, "alp", pageable))
+        when(repository.searchLike(ContentType.TEXT, null, null, pageable))
                 .thenReturn(new PageImpl<>(java.util.List.of(atom), pageable, 200L));
 
-        PageResult<AtomResponse> result = service.list(1, 500, ContentType.TEXT, "  alp  ", null);
+        PageResult<AtomResponse> result = service.list(1, 500, ContentType.TEXT, "   ", null);
 
         assertThat(result.totalElements()).isEqualTo(200);
         assertThat(result.page()).isEqualTo(1);
         assertThat(result.content()).hasSize(1);
         assertThat(result.content().get(0).contentText()).isEqualTo("alpha");
-        verify(repository).searchLike(ContentType.TEXT, null, "alp", pageable);
+        verify(repository).searchLike(ContentType.TEXT, null, null, pageable);
+    }
+
+    @Test
+    void list_shortKeyword_usesLikeFallback() {
+        KnowledgeAtom atom = new KnowledgeAtom.Builder("alpha", ContentType.TEXT).build();
+        Pageable pageable = PageRequest.of(0, 20);
+        when(repository.searchLike(null, null, "a", pageable))
+                .thenReturn(new PageImpl<>(java.util.List.of(atom), pageable, 1L));
+
+        PageResult<AtomResponse> result = service.list(0, 20, null, "a", null);
+
+        assertThat(result.totalElements()).isEqualTo(1);
+        verify(repository).searchLike(null, null, "a", pageable);
+    }
+
+    @Test
+    void list_fulltextEligible_usesFulltextAndPreservesRankingOrder() {
+        KnowledgeAtom first = new KnowledgeAtom.Builder("spring data", ContentType.TEXT).build();
+        first.setId(1L);
+        KnowledgeAtom second = new KnowledgeAtom.Builder("spring boot", ContentType.TEXT).build();
+        second.setId(2L);
+        Pageable pageable = PageRequest.of(0, 20);
+        Page<Long> idPage = new PageImpl<>(java.util.List.of(2L, 1L), pageable, 2L);
+        when(repository.searchFulltext(null, null, "+spring", pageable)).thenReturn(idPage);
+        when(repository.findAllById(java.util.List.of(2L, 1L)))
+                .thenReturn(java.util.List.of(first, second)); // unordered on purpose
+
+        PageResult<AtomResponse> result = service.list(0, 20, null, "spring", null);
+
+        assertThat(result.totalElements()).isEqualTo(2);
+        assertThat(result.content()).extracting(AtomResponse::id).containsExactly(2L, 1L);
+    }
+
+    @Test
+    void list_fulltextZeroHits_fallsBackToLike() {
+        KnowledgeAtom atom = new KnowledgeAtom.Builder("spring boot", ContentType.TEXT).build();
+        Pageable pageable = PageRequest.of(0, 20);
+        Page<Long> empty = new PageImpl<>(java.util.List.of(), pageable, 0L);
+        when(repository.searchFulltext(null, null, "+spring", pageable)).thenReturn(empty);
+        when(repository.searchLike(null, null, "spring", pageable))
+                .thenReturn(new PageImpl<>(java.util.List.of(atom), pageable, 1L));
+
+        PageResult<AtomResponse> result = service.list(0, 20, null, "spring", null);
+
+        assertThat(result.totalElements()).isEqualTo(1);
+        verify(repository).searchLike(null, null, "spring", pageable);
     }
 
     @Test

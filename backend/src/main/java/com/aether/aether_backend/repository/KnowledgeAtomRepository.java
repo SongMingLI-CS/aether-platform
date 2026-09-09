@@ -40,6 +40,39 @@ public interface KnowledgeAtomRepository extends JpaRepository<KnowledgeAtom, Lo
                                    @Param("keyword") String keyword,
                                    Pageable pageable);
 
+    /**
+     * MySQL ngram FULLTEXT search over content_text only (InnoDB restriction:
+     * the MATCH() column list must match one FULLTEXT index exactly). Native
+     * because JPQL cannot express MATCH...AGAINST; {@code is_deleted} must be
+     * filtered manually here.
+     *
+     * @return matching atom ids ordered by relevance desc
+     */
+    @Query(value = """
+            SELECT a.id
+            FROM t_knowledge_atom a
+            WHERE a.is_deleted = 0
+              AND (:contentType IS NULL OR a.content_type = :contentType)
+              AND (:tag IS NULL OR EXISTS (
+                    SELECT 1 FROM t_atom_tag t WHERE t.atom_id = a.id AND t.tag_name = :tag))
+              AND MATCH(a.content_text) AGAINST (:kw IN BOOLEAN MODE)
+            ORDER BY MATCH(a.content_text) AGAINST (:kw IN BOOLEAN MODE) DESC, a.id DESC
+            """,
+            countQuery = """
+            SELECT COUNT(*)
+            FROM t_knowledge_atom a
+            WHERE a.is_deleted = 0
+              AND (:contentType IS NULL OR a.content_type = :contentType)
+              AND (:tag IS NULL OR EXISTS (
+                    SELECT 1 FROM t_atom_tag t WHERE t.atom_id = a.id AND t.tag_name = :tag))
+              AND MATCH(a.content_text) AGAINST (:kw IN BOOLEAN MODE)
+            """,
+            nativeQuery = true)
+    Page<Long> searchFulltext(@Param("contentType") String contentType,
+                              @Param("tag") String tag,
+                              @Param("kw") String kw,
+                              Pageable pageable);
+
     /** All tag names carried by non-deleted atoms (aggregated in the service). */
     @Query("select t from KnowledgeAtom a join a.tags t")
     List<String> findAllTagNames();
