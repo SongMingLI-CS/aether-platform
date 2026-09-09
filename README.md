@@ -135,6 +135,8 @@ npm run desktop:dist   # 打包：先构建 dist/，再 electron-builder 产出�
 cd backend && ./mvnw test        # 需要 Docker 正在运行
 ```
 
+> 备份与恢复、索引重建、Outbox 人工介入见 [`docs/ops_backup_restore.md`](docs/ops_backup_restore.md)；一键脚本 `scripts/backup.sh`。
+
 ## 📁 目录结构
 
 ```
