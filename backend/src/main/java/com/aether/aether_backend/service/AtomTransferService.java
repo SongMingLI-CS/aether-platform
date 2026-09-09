@@ -43,7 +43,7 @@ public class AtomTransferService {
         List<KnowledgeAtom> atoms = atomRepository.findAll(); // @SQLRestriction excludes deleted
         List<AtomTransferItem> items = new ArrayList<>(atoms.size());
         for (KnowledgeAtom atom : atoms) {
-            items.add(new AtomTransferItem(null, atom.getContentType(),
+            items.add(new AtomTransferItem(atom.getTitle(), atom.getContentType(),
                     atom.getContentText(), List.of(), atom.getCreatedAt()));
         }
         return new AtomExportFile("1.0", Instant.now(), items.size(), items);
@@ -73,10 +73,9 @@ public class AtomTransferService {
                     continue;
                 }
                 ContentType type = item.contentType() == null ? ContentType.TEXT : item.contentType();
-                // NOTE: title/tags arrive in the payload but KnowledgeAtom has no such
-                // fields yet (added in M6); they are applied then, keeping schemaVersion=1.0
-                // JSON round-trip stable from day one.
-                atomService.create(new AtomCreateRequest(item.contentText(), type));
+                // title/tags round-trip: title applied now; tags applied in M6-T2
+                // (schemaVersion=1.0 JSON is stable from day one).
+                atomService.create(new AtomCreateRequest(item.contentText(), type, item.title()));
                 created++;
             } catch (RuntimeException ex) {
                 errors.add(new ImportError(i, ex.getMessage()));

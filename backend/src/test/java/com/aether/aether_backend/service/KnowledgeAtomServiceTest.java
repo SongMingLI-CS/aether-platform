@@ -144,6 +144,47 @@ class KnowledgeAtomServiceTest {
     }
 
     @Test
+    void create_withBlankTitle_storesNull() {
+        when(repository.save(any(KnowledgeAtom.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        service.create(new AtomCreateRequest("hello", ContentType.TEXT, "   "));
+
+        verify(repository).save(argThat(atom -> atom.getTitle() == null));
+    }
+
+    @Test
+    void create_withTitle_trimsAndStores() {
+        when(repository.save(any(KnowledgeAtom.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        service.create(new AtomCreateRequest("hello", ContentType.TEXT, "   Spring 笔记  "));
+
+        verify(repository).save(argThat(atom -> "Spring 笔记".equals(atom.getTitle())));
+    }
+
+    @Test
+    void update_titleBlank_clearsToNull() {
+        KnowledgeAtom atom = new KnowledgeAtom.Builder("orig", ContentType.TEXT).build();
+        atom.setTitle("old title");
+        when(repository.findById(1L)).thenReturn(Optional.of(atom));
+        when(repository.save(any(KnowledgeAtom.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        service.update(1L, new AtomUpdateRequest(null, null, "   "));
+
+        verify(repository).save(argThat(saved -> saved.getTitle() == null));
+    }
+
+    @Test
+    void update_titleOnly_doesNotWriteOutbox() {
+        KnowledgeAtom atom = new KnowledgeAtom.Builder("orig", ContentType.TEXT).build();
+        when(repository.findById(1L)).thenReturn(Optional.of(atom));
+        when(repository.save(any(KnowledgeAtom.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        service.update(1L, new AtomUpdateRequest(null, null, "new title"));
+
+        verify(outboxRepository, never()).save(any(OutboxEvent.class));
+    }
+
+    @Test
     void delete_writesDeletedOutboxRow() {
         KnowledgeAtom atom = new KnowledgeAtom.Builder("x", ContentType.TEXT).build();
         when(repository.findById(1L)).thenReturn(Optional.of(atom));

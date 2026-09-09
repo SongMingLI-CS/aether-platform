@@ -8,7 +8,7 @@ import jakarta.validation.constraints.Size;
 
 /**
  * Create-atom request. Content is intentionally "raw text or markdown" only
- * (CTO constraint: no rich text / WYSIWYG).
+ * (CTO constraint: no rich text / WYSIWYG). {@code title} is optional (V1.0).
  */
 public record AtomCreateRequest(
 
@@ -17,5 +17,13 @@ public record AtomCreateRequest(
         String contentText,
 
         @NotNull(message = "contentType 不能为空")
-        ContentType contentType) {
+        ContentType contentType,
+
+        @Size(max = 200, message = "title 不能超过 200 字符")
+        String title) {
+
+    /** Backwards-compatible two-arg form (no title). */
+    public AtomCreateRequest(String contentText, ContentType contentType) {
+        this(contentText, contentType, null);
+    }
 }

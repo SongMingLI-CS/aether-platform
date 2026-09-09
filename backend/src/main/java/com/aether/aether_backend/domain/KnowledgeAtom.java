@@ -35,6 +35,10 @@ public class KnowledgeAtom {
     @Column(nullable = false, length = 20)
     private ContentType contentType;
 
+    // V1.0 (G4): optional short title for readability & search (blank = null).
+    @Column(length = 200)
+    private String title;
+
     // UTC instants: no ambiguity across timezones
     @Column(nullable = false)
     private Instant createdAt;
@@ -88,6 +92,7 @@ public class KnowledgeAtom {
     private KnowledgeAtom(Builder builder) {
         this.contentText = builder.contentText;
         this.contentType = builder.contentType;
+        this.title = builder.title;
         // id, createdAt, updatedAt, isDeleted 将被 "JPA" 和 "@PrePersist" 自动管理
     }
 
@@ -97,7 +102,8 @@ public class KnowledgeAtom {
         private final String contentText;
         private final ContentType contentType;
 
-        // "可选" 字段 (我们暂时没有，但Builder模式支持)
+        // "可选" 字段 (V1.0: title; tags 在后续迭代接入)
+        private String title;
 
         public Builder(String contentText, ContentType contentType) {
             // 在Builder的"构造器"中"强制"所有"必填"参数
@@ -106,6 +112,11 @@ public class KnowledgeAtom {
             }
             this.contentText = contentText;
             this.contentType = contentType;
+        }
+
+        public Builder title(String title) {
+            this.title = title;
+            return this;
         }
 
         // "build()" 方法：真正"创建" KnowledgeAtom 的地方
@@ -140,6 +151,14 @@ public class KnowledgeAtom {
 
     public void setContentType(ContentType contentType) {
         this.contentType = contentType;
+    }
+
+    public String getTitle() {
+        return title;
+    }
+
+    public void setTitle(String title) {
+        this.title = title;
     }
 
     public Instant getCreatedAt() {

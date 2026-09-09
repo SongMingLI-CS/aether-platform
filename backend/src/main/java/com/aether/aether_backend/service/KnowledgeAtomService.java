@@ -41,11 +41,17 @@ public class KnowledgeAtomService {
 
     @Transactional
     public KnowledgeAtom create(AtomCreateRequest request) {
-        KnowledgeAtom atom = new KnowledgeAtom.Builder(request.contentText(), request.contentType()).build();
+        KnowledgeAtom atom = new KnowledgeAtom.Builder(request.contentText(), request.contentType())
+                .title(normalizeTitle(request.title()))
+                .build();
         KnowledgeAtom saved = repository.save(atom);
         outboxRepository.save(new OutboxEvent(saved.getId(), OutboxEventType.CREATED,
                 "{\"atomId\":" + saved.getId() + "}"));
         return saved;
+    }
+
+    private String normalizeTitle(String title) {
+        return StringUtils.hasText(title) ? title.trim() : null;
     }
 
     @Transactional(readOnly = true)
@@ -79,6 +85,9 @@ public class KnowledgeAtomService {
         }
         if (request.contentType() != null) {
             atom.setContentType(request.contentType());
+        }
+        if (request.title() != null) {
+            atom.setTitle(normalizeTitle(request.title())); // blank -> clear
         }
         KnowledgeAtom saved = repository.save(atom);
         if (contentChanged) {
