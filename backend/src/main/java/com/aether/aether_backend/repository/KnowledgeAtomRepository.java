@@ -15,6 +15,12 @@ import com.aether.aether_backend.domain.KnowledgeAtom;
 public interface KnowledgeAtomRepository extends JpaRepository<KnowledgeAtom, Long> {
 
     /**
+     * True when any non-deleted atom already has exactly this content text
+     * (used by bulk import to skip exact duplicates).
+     */
+    boolean existsByContentText(String contentText);
+
+    /**
      * Paginated search with optional filters. Deleted rows are excluded by the
      * entity-level @SQLRestriction.
      */

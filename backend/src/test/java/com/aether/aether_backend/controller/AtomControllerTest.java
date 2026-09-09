@@ -8,6 +8,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -25,8 +26,12 @@ import com.aether.aether_backend.common.api.PageResult;
 import com.aether.aether_backend.domain.ContentType;
 import com.aether.aether_backend.domain.KnowledgeAtom;
 import com.aether.aether_backend.dto.AtomCreateRequest;
+import com.aether.aether_backend.dto.AtomExportFile;
+import com.aether.aether_backend.dto.AtomImportRequest;
+import com.aether.aether_backend.dto.AtomImportSummary;
 import com.aether.aether_backend.dto.AtomResponse;
 import com.aether.aether_backend.dto.AtomUpdateRequest;
+import com.aether.aether_backend.service.AtomTransferService;
 import com.aether.aether_backend.service.KnowledgeAtomService;
 
 /**
@@ -41,6 +46,9 @@ class AtomControllerTest {
 
     @MockBean
     private KnowledgeAtomService service;
+
+    @MockBean
+    private AtomTransferService transferService;
 
     @Test
     void create_returns201WithCreatedAtom() throws Exception {
@@ -120,6 +128,33 @@ class AtomControllerTest {
         mockMvc.perform(delete("/api/v1/atoms/5"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(0));
+    }
+
+    @Test
+    void export_returnsRawJsonAttachmentFile() throws Exception {
+        when(transferService.exportFile()).thenReturn(new AtomExportFile(
+                "1.0", Instant.parse("2026-01-01T00:00:00Z"), 0L, List.of()));
+
+        mockMvc.perform(get("/api/v1/atoms/export"))
+                .andExpect(status().isOk())
+                .andExpect(header().string(org.springframework.http.HttpHeaders.CONTENT_DISPOSITION,
+                        org.hamcrest.Matchers.containsString("attachment; filename=\"aether-atoms-")))
+                .andExpect(jsonPath("$.schemaVersion").value("1.0"));
+    }
+
+    @Test
+    void import_returnsImportSummary() throws Exception {
+        when(transferService.importAtoms(any(AtomImportRequest.class)))
+                .thenReturn(new AtomImportSummary(2, 2, 0, List.of()));
+
+        mockMvc.perform(post("/api/v1/atoms/import")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"atoms\":[{\"contentText\":\"a\",\"contentType\":\"TEXT\"},"
+                                + "{\"contentText\":\"b\",\"contentType\":\"TEXT\"}]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.created").value(2))
+                .andExpect(jsonPath("$.data.total").value(2));
     }
 
     private static KnowledgeAtom atom(long id, String contentText) {
