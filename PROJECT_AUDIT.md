@@ -150,13 +150,14 @@ network, put an authenticating reverse proxy in front and/or set `AETHER_ADMIN_T
 | 7 | **P2** | `common/web/AdminTokenFilter.java`, `ErrorCode`, `application.properties`, `.env.example` | New opt-in `X-Aether-Token` guard for `/api/v1/admin/**` (constant-time compare, unified 401 envelope, disabled by default). |
 | 8 | **P2** | `common/config/OpenApiConfig.java` | Swagger/OpenAPI reported `v0.2`; now the real `aether.app.version`. |
 | 9 | **P2** | `src/components/AtomsView.tsx` | Search is debounced (300 ms) instead of firing one request per keystroke. |
-| 10 | Tests | `TagAggregationIntegrationTest`, `AtomTransferIntegrationTest`, `AdminTokenFilterTest` | +9 tests (real MySQL + pure unit). |
-| 11 | Docs | `PROJECT_AUDIT.md`, `README.md`, `CHANGELOG.md`, `docs/api_v1.md`, `frontend/.env.example` | This audit, env matrix, error code 40100, desktop env vars. |
+| 10 | Tests | `TagAggregationIntegrationTest`, `AtomTransferIntegrationTest`, `AdminTokenFilterTest` | New coverage: real-MySQL tag aggregation, import partial-success regression, admin-token guard branches. |
+| 11 | Tests | the six `*IntegrationTest`/`ApplicationTests` Testcontainers classes | Added `withUrlParam("sslMode","DISABLED")`: MySQL 8's auto-generated TLS cert intermittently looked "not yet valid" (host/container clock skew), making the suite flaky. Tests now pass deterministically. |
+| 12 | Docs | `PROJECT_AUDIT.md`, `README.md`, `CHANGELOG.md`, `docs/api_v1.md`, `frontend/.env.example` | This audit, env matrix, error code 40100, desktop env vars. |
 
 ## 8. Verification
 
 ```
-Backend   ./mvnw test          -> 105 tests, 0 failures, 0 errors  (Testcontainers MySQL 8)
+Backend   ./mvnw clean test    -> 106 tests, 0 failures, 0 errors  (Testcontainers MySQL 8)
           ./mvnw test-compile  -> BUILD SUCCESS
 Frontend  npm run build        -> tsc -b + vite build, success (no type errors)
 ```
@@ -202,7 +203,7 @@ P1 findings and are both fixed.)*
 | Auth | **80** | Local-first by design (no login); opt-in admin token guard + documented reverse-proxy path. |
 | Storage | **85** | Vector store pluggable (memory/qdrant); no object storage needed (text atoms only). |
 | AI | **90** | Fully local embeddings, pluggable providers, HTTP timeouts, idempotent retry via outbox. |
-| Testing | **92** | 105 backend tests incl. 6 Testcontainers classes against real MySQL; no frontend runner yet. |
+| Testing | **92** | 106 backend tests incl. 6 Testcontainers classes against real MySQL; no frontend runner yet. |
 | Security | **88** | No secrets in repo, secret-ignore fixed, parameterised queries, opt-in admin guard; CORS `*` default. |
 
 **Overall Production Readiness: 90 / 100** — data-driven, backend-backed, DB-persistent and
