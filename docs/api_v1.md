@@ -40,7 +40,10 @@
 
 - `GET /api/v1/tags?page=0&size=100` → `PageResult<TagCount{name,count}>`（count 降序）。
 
-## 5. 索引维护 /api/v1/admin/index（local-only，无鉴权）
+## 5. 索引维护 /api/v1/admin/index（local-only）
+
+> 默认无鉴权（本地优先）。设置环境变量 `AETHER_ADMIN_TOKEN` 后，本节接口要求请求头
+> `X-Aether-Token`，否则返回 `40100`；未设置时行为与 V1.0 完全一致（向后兼容）。
 
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
@@ -56,6 +59,7 @@
 | code | HTTP | 含义 |
 | :--- | :--- | :--- |
 | 40000 | 400 | 参数/校验/非法流转 |
+| 40100 | 401 | 未授权（仅当设置 `AETHER_ADMIN_TOKEN` 时用于 `/api/v1/admin/**`） |
 | 40400 | 404 | 资源不存在 |
 | 40500 | 405 | 方法不支持 |
 | 40900 | 409 | 乐观锁/重建冲突 |
@@ -64,4 +68,9 @@
 
 ## 8. 环境变量（新）
 
-见 `backend/.env.example`：`AETHER_OUTBOX_*`、`AETHER_SEARCH_ENGINE`、`AETHER_CORS_ALLOWED_ORIGINS`、`AETHER_APP_VERSION`。Outbox 投递失败重试自动退避，超 `AETHER_OUTBOX_MAX_ATTEMPTS`（默认 5）转 DEAD（人工介入见 `docs/ops_backup_restore.md`）。
+见 `backend/.env.example`：`AETHER_OUTBOX_*`、`AETHER_SEARCH_ENGINE`、`AETHER_CORS_ALLOWED_ORIGINS`、
+`AETHER_APP_VERSION`、`AETHER_ADMIN_TOKEN`。Outbox 投递失败重试自动退避，超
+`AETHER_OUTBOX_MAX_ATTEMPTS`（默认 5）转 DEAD（人工介入见 `docs/ops_backup_restore.md`）。
+
+桌面壳（Electron 主进程）另有 `AETHER_BACKEND_URL`（默认 `http://localhost:8080`）与
+`VITE_DEV_SERVER_URL`，见 `frontend/.env.example`。

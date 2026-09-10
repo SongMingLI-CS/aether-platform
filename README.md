@@ -167,8 +167,11 @@ npm run build      # 类型检查 + 生产构建 → dist/
 
 ## 🔐 配置与安全约定
 
-- **仓库中不存任何真实口令**：数据源凭据全部来自环境变量（`DB_URL` / `DB_USERNAME` / `DB_PASSWORD`），见 [`backend/.env.example`](backend/.env.example)。
-- **API 无鉴权（本地优先）**：REST 与 SSE 端点不带登录，面向本机 / 可信内网使用；如需暴露到公网，请在其前置反向代理鉴权或 API 网关。
+- **仓库中不存任何真实口令**：数据源凭据全部来自环境变量（`DB_URL` / `DB_USERNAME` / `DB_PASSWORD`），见 [`backend/.env.example`](backend/.env.example)；`backend/.env` 与 `frontend/.env` 均已被 `.gitignore` 忽略（`.env.example` 模板除外）。
+- **API 无鉴权（本地优先）**：REST 与 SSE 端点默认不带登录，面向本机 / 可信内网使用。
+  - 需要把维护接口（`/api/v1/admin/**`）暴露到本机之外时，可设置 `AETHER_ADMIN_TOKEN`，此后这些接口要求请求头 `X-Aether-Token`（未设置 = 保持现状，向后兼容），错误码 `40100`。
+  - 面向公网时仍建议在前置反向代理 / API 网关做统一鉴权。
+- 桌面壳的后端地址由 `AETHER_BACKEND_URL`（默认 `http://localhost:8080`）控制，见 [`frontend/.env.example`](frontend/.env.example)。
 - 时间统一按 **UTC**（实体使用 `java.time.Instant`）。
 - 删除采用**逻辑删除**（`is_deleted`），查询自动过滤；实体带 `@Version` 乐观锁防并发覆盖。
 - API 统一返回 `Result{code, message, data, timestamp}`，错误码见 `ErrorCode`。
@@ -183,4 +186,5 @@ npm run build      # 类型检查 + 生产构建 → dist/
 - [`docs/api_v1.md`](docs/api_v1.md) —— API 速查（V1.0，合并版）
 - [`docs/ops_backup_restore.md`](docs/ops_backup_restore.md) —— 备份恢复与 Outbox 运维
 - [`docs/macos-signing.md`](docs/macos-signing.md) —— macOS 代码签名与公证
+- [`PROJECT_AUDIT.md`](PROJECT_AUDIT.md) —— 生产就绪度审计（架构 / 功能矩阵 / 模拟数据审计 / API 与数据库真实性 / 安全检查）
 
