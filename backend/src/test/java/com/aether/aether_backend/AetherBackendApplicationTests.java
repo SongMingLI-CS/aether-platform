@@ -33,7 +33,11 @@ class AetherBackendApplicationTests {
             new MySQLContainer<>("mysql:8.0")
                     .withDatabaseName("aether_db")
                     .withUsername("test")
-                    .withPassword("test");
+                    .withPassword("test")
+                    // Host/container clock skew can make MySQL's auto-generated TLS
+                    // certificate look "not yet valid". A throwaway local test DB
+                    // needs no TLS, so disable it to keep the suite deterministic.
+                    .withUrlParam("sslMode", "DISABLED");
 
     @Autowired
     private KnowledgeAtomRepository repository;

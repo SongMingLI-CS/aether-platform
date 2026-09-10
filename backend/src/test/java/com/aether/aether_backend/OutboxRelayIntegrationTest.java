@@ -38,6 +38,9 @@ class OutboxRelayIntegrationTest {
                     .withDatabaseName("aether_db")
                     .withUsername("test")
                     .withPassword("test")
+                    // See AetherBackendApplicationTests: disable TLS to avoid
+                    // clock-skew certificate failures in the throwaway test DB.
+                    .withUrlParam("sslMode", "DISABLED")
                     // Lower InnoDB memory so the container fits on memory-constrained
                     // dev hosts shared with other Docker workloads.
                     .withCommand("--innodb-buffer-pool-size=64M",

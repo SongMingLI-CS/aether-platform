@@ -39,7 +39,10 @@ class ConnectionDiscoveryIntegrationTest {
             new MySQLContainer<>("mysql:8.0")
                     .withDatabaseName("aether_db")
                     .withUsername("test")
-                    .withPassword("test");
+                    .withPassword("test")
+                    // See AetherBackendApplicationTests: disable TLS to avoid
+                    // clock-skew certificate failures in the throwaway test DB.
+                    .withUrlParam("sslMode", "DISABLED");
 
     @Autowired
     private KnowledgeAtomRepository atomRepository;
