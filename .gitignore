@@ -1,3 +1,13 @@
 # Local environment secrets - never commit real credentials
 .env
+.env.local
+*.env
+# ...but the documented templates are tracked on purpose.
+!.env.example
+!**/.env.example
+
+# Build artifacts
+node_modules/
+dist/
+release/
 

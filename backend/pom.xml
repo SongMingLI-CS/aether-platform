@@ -99,6 +99,8 @@
 	</dependencies>
 
 	<build>
+		<!-- Deterministic artifact name so Dockerfile/CI never depend on the version. -->
+		<finalName>aether-backend</finalName>
 		<plugins>
 			<plugin>
 				<groupId>org.apache.maven.plugins</groupId>

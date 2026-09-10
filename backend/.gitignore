@@ -1,5 +1,11 @@
 HELP.md
 target/
+
+# Local environment secrets (DB_URL / DB_USERNAME / DB_PASSWORD) - never commit.
+.env
+.env.local
+*.env
+!.env.example
 .mvn/wrapper/maven-wrapper.jar
 !**/src/main/**/target/
 !**/src/test/**/target/
