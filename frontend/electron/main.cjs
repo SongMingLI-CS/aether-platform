@@ -106,6 +106,8 @@ function showNotification(connection) {
     n.close()
   })
   n.show()
+  // Keep the tray "N 条待确认连接" tooltip honest as new connections arrive.
+  refreshPendingCount()
 }
 
 async function refreshPendingCount() {

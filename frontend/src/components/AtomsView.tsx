@@ -27,6 +27,8 @@ interface AtomsViewProps {
 
 export default function AtomsView({ focusAtomId = null, onFocusHandled }: AtomsViewProps) {
   const [keyword, setKeyword] = useState('')
+  // Typed value is debounced before it hits the network (see effect below).
+  const [keywordInput, setKeywordInput] = useState('')
   const [tagFilter, setTagFilter] = useState('')
   const [contentType, setContentType] = useState<ContentType | ''>('')
   const [page, setPage] = useState(0)
@@ -68,6 +70,13 @@ export default function AtomsView({ focusAtomId = null, onFocusHandled }: AtomsV
   useEffect(() => {
     load()
   }, [load])
+
+  // Debounce keyword typing so a search request goes out once the user pauses,
+  // instead of one request per keystroke.
+  useEffect(() => {
+    const timer = setTimeout(() => setKeyword(keywordInput.trim()), 300)
+    return () => clearTimeout(timer)
+  }, [keywordInput])
 
   useEffect(() => {
     listTags()
@@ -204,9 +213,9 @@ export default function AtomsView({ focusAtomId = null, onFocusHandled }: AtomsV
         <input
           type="text"
           placeholder="搜索关键词…"
-          value={keyword}
+          value={keywordInput}
           onChange={(e) => {
-            setKeyword(e.target.value)
+            setKeywordInput(e.target.value)
             setPage(0)
           }}
         />

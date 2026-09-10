@@ -10,19 +10,75 @@ import type {
   TagCount,
 } from './types'
 
-const API_BASE = (typeof window !== 'undefined' && window.aether?.backendUrl) || ''
+export const API_BASE = (typeof window !== 'undefined' && window.aether?.backendUrl) || ''
 const V1 = `${API_BASE}/api/v1`
 
+/** Requests are aborted after this long so a hung backend surfaces as an error. */
+const REQUEST_TIMEOUT_MS = 15000
+
+export interface PingInfo {
+  status: string
+  version?: string
+  outbox?: { pending: number }
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { name?: string }).name === 'AbortError'
+  )
+}
+
+/**
+ * Reads the unified `Result` envelope. Tolerates empty bodies (204/HEAD) and
+ * converts non-JSON payloads (proxy/HTML error pages) into a readable error
+ * instead of leaking a raw `SyntaxError`.
+ */
+async function readEnvelope<T>(res: Response): Promise<Result<T>> {
+  const text = await res.text()
+  if (!text) {
+    if (res.ok) {
+      return { code: 0, message: 'OK', data: null as T, timestamp: '' }
+    }
+    throw new Error(`HTTP ${res.status}`)
+  }
+  try {
+    return JSON.parse(text) as Result<T>
+  } catch {
+    throw new Error(`服务端返回了非 JSON 响应（HTTP ${res.status}）`)
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
-    ...init,
-  })
-  const body = (await res.json()) as Result<T>
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  let res: Response
+  try {
+    res = await fetch(url, {
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      ...init,
+    })
+  } catch (error) {
+    throw new Error(
+      isAbortError(error)
+        ? '请求超时：后端未在预期时间内响应'
+        : `无法连接后端：${(error as Error).message}`,
+    )
+  } finally {
+    clearTimeout(timer)
+  }
+  const body = await readEnvelope<T>(res)
   if (!res.ok || body.code !== 0) {
     throw new Error(body.message || `HTTP ${res.status}`)
   }
   return body.data
+}
+
+/** Liveness probe; uses the desktop bridge base URL when running in Electron. */
+export function getPing(): Promise<PingInfo> {
+  return request<PingInfo>(`${API_BASE}/api/ping`)
 }
 
 export interface AtomQuery {
@@ -101,7 +157,11 @@ export function listTags(page = 0, size = 100): Promise<PageResult<TagCount>> {
 
 export async function exportAtomsFile(): Promise<void> {
   const res = await fetch(`${V1}/atoms/export`, { headers: { Accept: 'application/json' } })
-  if (!res.ok) throw new Error(`导出失败 HTTP ${res.status}`)
+  if (!res.ok) {
+    // Surface the backend's unified error message instead of a bare status code.
+    const body = await readEnvelope<unknown>(res).catch(() => null)
+    throw new Error(body?.message || `导出失败 HTTP ${res.status}`)
+  }
   const blob = await res.blob()
   const disposition = res.headers.get('Content-Disposition') ?? ''
   const name = /filename="?([^";]+)"?/.exec(disposition)?.[1] ?? 'aether-atoms.json'
@@ -115,7 +175,12 @@ export async function exportAtomsFile(): Promise<void> {
 
 export async function importAtomsFile(file: File): Promise<AtomImportSummary> {
   const text = await file.text()
-  const parsed = JSON.parse(text) as { atoms?: AtomImportItem[] }
+  let parsed: { atoms?: AtomImportItem[] }
+  try {
+    parsed = JSON.parse(text) as { atoms?: AtomImportItem[] }
+  } catch {
+    throw new Error('文件不是合法的 JSON 导出文件')
+  }
   if (!parsed.atoms || parsed.atoms.length === 0) {
     throw new Error('文件中没有可导入的知识原子')
   }
@@ -124,7 +189,7 @@ export async function importAtomsFile(file: File): Promise<AtomImportSummary> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ atoms: parsed.atoms }),
   })
-  const body = (await res.json()) as Result<AtomImportSummary>
+  const body = await readEnvelope<AtomImportSummary>(res)
   if (!res.ok || body.code !== 0) throw new Error(body.message || `HTTP ${res.status}`)
   return body.data
 }

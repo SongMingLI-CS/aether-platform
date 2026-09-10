@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import './App.css'
+import { getPing } from './api'
 import AtomsView from './components/AtomsView'
 import ConnectionsView from './components/ConnectionsView'
 
@@ -19,15 +20,25 @@ export default function App() {
     window.aether?.getOpenAtLogin?.().then(setAutoOpen).catch(() => setAutoOpen(false))
   }, [hasDesktopBridge])
 
-  useEffect(() => {
-    fetch('/api/ping')
-      .then((res) => res.json())
-      .then((data: { code: number; data?: { status?: string } }) => {
-        setPing(data.data?.status ?? '')
-        setState(data.code === 0 ? 'online' : 'offline')
+  // Liveness probe. Uses the shared API client so the Electron shell (file://)
+  // talks to window.aether.backendUrl instead of a relative URL that would
+  // resolve to the local filesystem.
+  const checkBackend = useCallback(() => {
+    setState('loading')
+    getPing()
+      .then((info) => {
+        setPing(info.version ? `${info.status} (v${info.version})` : info.status)
+        setState('online')
       })
-      .catch(() => setState('offline'))
+      .catch(() => {
+        setPing(null)
+        setState('offline')
+      })
   }, [])
+
+  useEffect(() => {
+    checkBackend()
+  }, [checkBackend])
 
   // Hash routing (#atom-<id> / #connections) plus Electron deep links.
   useEffect(() => {
@@ -86,6 +97,11 @@ export default function App() {
             {state === 'online' && `后端在线：${ping}`}
             {state === 'offline' && '后端不可达（请确认 8080 端口服务已启动）'}
           </span>
+          {state === 'offline' && (
+            <button className="btn" style={{ marginLeft: 10 }} onClick={checkBackend}>
+              重试
+            </button>
+          )}
         </div>
       </header>
 
