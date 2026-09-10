@@ -7,6 +7,7 @@ package com.aether.aether_backend.common.exception;
 public enum ErrorCode {
 
     BAD_REQUEST(40000, 400, "参数错误"),
+    UNAUTHORIZED(40100, 401, "未授权"),
     RESOURCE_NOT_FOUND(40400, 404, "资源不存在"),
     METHOD_NOT_ALLOWED(40500, 405, "请求方法不支持"),
     VERSION_CONFLICT(40900, 409, "数据已被他人修改，请刷新后重试"),
