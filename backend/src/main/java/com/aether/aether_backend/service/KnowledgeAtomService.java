@@ -1,8 +1,5 @@
 package com.aether.aether_backend.service;
 
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -129,23 +126,13 @@ public class KnowledgeAtomService {
 
     @Transactional(readOnly = true)
     public PageResult<TagCount> listTags(int page, int size) {
-        Map<String, Long> counts = new LinkedHashMap<>();
-        for (String tagName : repository.findAllTagNames()) {
-            counts.merge(tagName, 1L, Long::sum);
-        }
-        List<TagCount> all = counts.entrySet().stream()
-                .map(e -> new TagCount(e.getKey(), e.getValue()))
-                .sorted(Comparator.comparingLong(TagCount::count).reversed()
-                        .thenComparing(TagCount::name))
+        Pageable pageable = PageRequest.of(Math.max(page, 0), PageUtil.clampSize(size));
+        Page<Object[]> tags = repository.aggregateTags(pageable);
+        List<TagCount> content = tags.getContent().stream()
+                .map(row -> new TagCount((String) row[0], ((Number) row[1]).longValue()))
                 .toList();
-        int pageNumber = Math.max(page, 0);
-        int pageSize = PageUtil.clampSize(size);
-        int total = all.size();
-        int totalPages = total == 0 ? 0 : (total + pageSize - 1) / pageSize;
-        int from = Math.min(pageNumber * pageSize, total);
-        int to = Math.min(from + pageSize, total);
-        List<TagCount> content = from >= total ? List.of() : new ArrayList<>(all.subList(from, to));
-        return new PageResult<>(total, totalPages, pageNumber, pageSize, content);
+        return new PageResult<>(tags.getTotalElements(), tags.getTotalPages(),
+                tags.getNumber(), tags.getSize(), content);
     }
 
     @Transactional

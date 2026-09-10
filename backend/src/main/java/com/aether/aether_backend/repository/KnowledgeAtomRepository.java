@@ -1,7 +1,5 @@
 package com.aether.aether_backend.repository;
 
-import java.util.List;
-
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -73,7 +71,19 @@ public interface KnowledgeAtomRepository extends JpaRepository<KnowledgeAtom, Lo
                               @Param("kw") String kw,
                               Pageable pageable);
 
-    /** All tag names carried by non-deleted atoms (aggregated in the service). */
-    @Query("select t from KnowledgeAtom a join a.tags t")
-    List<String> findAllTagNames();
+    /**
+     * Server-side tag aggregation: one row per tag with the number of non-deleted
+     * atoms carrying it, ordered by count desc then name asc. Aggregation and
+     * pagination both happen in MySQL (no full table scan into the JVM).
+     *
+     * @return rows of {@code [tagName (String), atomCount (Number)]}
+     */
+    @Query(value = """
+            select t, count(a)
+            from KnowledgeAtom a join a.tags t
+            group by t
+            order by count(a) desc, t asc
+            """,
+            countQuery = "select count(distinct t) from KnowledgeAtom a join a.tags t")
+    Page<Object[]> aggregateTags(Pageable pageable);
 }

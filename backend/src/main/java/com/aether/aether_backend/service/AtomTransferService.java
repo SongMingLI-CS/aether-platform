@@ -49,7 +49,6 @@ public class AtomTransferService {
         return new AtomExportFile("1.0", Instant.now(), items.size(), items);
     }
 
-    @Transactional
     public AtomImportSummary importAtoms(AtomImportRequest request) {
         List<AtomTransferItem> atoms = request == null ? null : request.atoms();
         if (atoms == null || atoms.isEmpty()) {
@@ -62,6 +61,11 @@ public class AtomTransferService {
         int created = 0;
         int skippedDuplicate = 0;
         List<ImportError> errors = new ArrayList<>();
+        // NOTE: import is intentionally NOT wrapped in a single transaction.
+        // Each item goes through KnowledgeAtomService.create(), which opens (and
+        // commits) its own transaction, so one bad row can never mark a shared
+        // transaction rollback-only and silently discard the rows that already
+        // succeeded. Partial success is a first-class outcome of this endpoint.
         for (int i = 0; i < atoms.size(); i++) {
             AtomTransferItem item = atoms.get(i);
             try {
