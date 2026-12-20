@@ -13,7 +13,8 @@ import WindowControls from './components/WindowControls'
 import { GearIcon, MoonIcon, SparklesIcon, SunIcon } from './components/Icons'
 import { useSettings } from './settings'
 import { isMacPlatform } from './platform'
-import { startSync } from './sync'
+import { startSync, subscribe } from './sync'
+import { ApiError } from './transport'
 import { pingBackend } from './api'
 
 type BackendState = 'loading' | 'online' | 'offline'
@@ -36,26 +37,66 @@ export default function App() {
 
   useEffect(() => {
     let generation = 0
+    let pending = false
+    let failures = 0
+    let retryAt = 0
+    let timer: number | undefined
+    let syncInterrupted = false
     const offline = () => {
+      window.clearTimeout(timer)
       generation++
+      pending = false
       setState('offline')
     }
     const check = () => {
       if (!navigator.onLine) return offline()
+      if (pending || document.visibilityState === 'hidden') return
+      window.clearTimeout(timer)
+      if (retryAt > Date.now()) {
+        timer = window.setTimeout(check, retryAt - Date.now())
+        return
+      }
+      pending = true
       const request = ++generation
       void pingBackend().then(data => {
         if (generation !== request) return
+        pending = false
+        failures = 0
         setPing(data.status)
         setState('online')
-      }).catch(() => { if (generation === request) setState('offline') })
+      }).catch(error => {
+        if (generation !== request) return
+        pending = false
+        setState('offline')
+        retryAt = error instanceof ApiError ? error.retryAt ?? 0 : 0
+        failures = Math.min(failures + 1, 6)
+        const delay = Math.min(120000, 5000 * 2 ** (failures - 1))
+        timer = window.setTimeout(check, Math.max(delay, retryAt - Date.now()))
+      })
     }
+    // A local service can restart without a browser network transition. A sync
+    // recovery is a reason to probe, never evidence that ping itself succeeded.
+    const unsubscribe = subscribe(({ status }) => {
+      if (status === 'offline' || status === 'error') {
+        if (status === 'offline' && !syncInterrupted && !failures) check()
+        syncInterrupted = true
+      } else if (status === 'idle' && syncInterrupted) {
+        syncInterrupted = false
+        if (failures) check()
+      }
+    })
+    const resume = () => { if (document.visibilityState === 'visible') check() }
     check()
     window.addEventListener('online', check)
     window.addEventListener('offline', offline)
+    document.addEventListener('visibilitychange', resume)
     return () => {
+      window.clearTimeout(timer)
       generation++
+      unsubscribe()
       window.removeEventListener('online', check)
       window.removeEventListener('offline', offline)
+      document.removeEventListener('visibilitychange', resume)
     }
   }, [])
 
