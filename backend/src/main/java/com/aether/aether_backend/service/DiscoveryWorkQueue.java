@@ -49,7 +49,17 @@ public class DiscoveryWorkQueue {
 
     @EventListener
     @Transactional(propagation = Propagation.MANDATORY)
-    public void updated(AtomUpdatedEvent event) { record(event.atomId()); }
+    public void updated(AtomUpdatedEvent event) {
+        record(event.atomId());
+        // The score belongs to the old text. Retire only unreviewed automatic
+        // pairs, in the same transaction as the edit and the replacement job.
+        // Do not overwrite a confirmation, dismissal or manual link.
+        jdbc.update("""
+                DELETE FROM t_knowledge_connection
+                WHERE origin='AUTO' AND status='PENDING'
+                  AND (source_atom_id=? OR target_atom_id=?)
+                """, event.atomId(), event.atomId());
+    }
 
     @EventListener
     @Transactional(propagation = Propagation.MANDATORY)

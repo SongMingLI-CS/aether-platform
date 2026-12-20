@@ -283,6 +283,44 @@ class DiscoveryWorkIntegrationTest {
     }
 
     @Test
+    void changingTextInvalidatesOnlyUnreviewedSuggestionsInTheSameTransaction() {
+        String text = "a transactional index of synthetic ocean currents in a tidal basin";
+        long first = create(text);
+        long second = create(text);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(worker.runOne()).isTrue();
+        var initial = pairs.findByAtomPair(first, second).orElseThrow();
+        assertThat(initial.getStatus()).isEqualTo(ConnectionStatus.PENDING);
+
+        atoms.update(first, new AtomUpdateRequest(text, null), 0L);
+        assertThat(count(first)).isZero();
+        assertThat(pairs.findByAtomPair(first, second).orElseThrow().getId()).isEqualTo(initial.getId());
+        String unrelated = "完全不相关的新内容，用一张清单记录每周采购物品。";
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            atoms.update(first, new AtomUpdateRequest(unrelated, null), 0L);
+            assertThat(connections.listForAtom(second, 0, 10).totalElements()).isZero();
+            tx.setRollbackOnly();
+        });
+        assertThat(pairs.findByAtomPair(first, second).orElseThrow().getId()).isEqualTo(initial.getId());
+        assertThat(count(first)).isZero();
+
+        atoms.update(second, new AtomUpdateRequest(unrelated, null), 0L);
+        assertThat(pairs.findByAtomPair(first, second)).isEmpty();
+        assertThat(worker.runOne()).isTrue();
+        assertThat(pairs.findByAtomPair(first, second)).isEmpty();
+        atoms.update(first, new AtomUpdateRequest(unrelated, null), 0L);
+        assertThat(worker.runOne()).isTrue();
+        var fresh = pairs.findByAtomPair(first, second).orElseThrow();
+        assertThat(fresh.getId()).isNotEqualTo(initial.getId());
+        connections.updateStatus(fresh.getId(), ConnectionStatus.CONFIRMED);
+        atoms.update(first, new AtomUpdateRequest(text, null), 1L);
+        assertThat(worker.runOne()).isTrue();
+        var kept = pairs.findByAtomPair(first, second).orElseThrow();
+        assertThat(kept.getId()).isEqualTo(fresh.getId());
+        assertThat(kept.getStatus()).isEqualTo(ConnectionStatus.CONFIRMED);
+    }
+
+    @Test
     void stalePointForAPendingEditOrDeletionCannotCreateASuggestion() {
         String text = "旧的向量仍可被搜索到，待处理的改动或删除必须阻止关联。";
         long first = create(text);

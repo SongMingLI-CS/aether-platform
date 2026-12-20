@@ -78,8 +78,8 @@ public class KnowledgeAtomService {
             if (request.contentText().isBlank()) {
                 throw new BusinessException(ErrorCode.BAD_REQUEST, "contentText 不能为空白");
             }
-            atom.setContentText(request.contentText());
-            contentChanged = true;
+            contentChanged = !request.contentText().equals(atom.getContentText());
+            if (contentChanged) atom.setContentText(request.contentText());
         }
         if (request.contentType() != null) {
             atom.setContentType(request.contentType());
