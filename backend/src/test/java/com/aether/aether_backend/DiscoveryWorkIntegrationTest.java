@@ -1,0 +1,304 @@
+package com.aether.aether_backend;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.testcontainers.containers.MySQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+import com.aether.aether_backend.domain.ContentType;
+import com.aether.aether_backend.dto.AtomCreateRequest;
+import com.aether.aether_backend.dto.AtomUpdateRequest;
+import com.aether.aether_backend.service.DiscoveryWorker;
+import com.aether.aether_backend.service.DiscoveryWorkQueue;
+import com.aether.aether_backend.service.KnowledgeConnectionService;
+import com.aether.aether_backend.domain.ConnectionStatus;
+import com.aether.aether_backend.repository.KnowledgeConnectionRepository;
+import com.aether.aether_backend.service.KnowledgeAtomService;
+import com.aether.aether_backend.service.vectorstore.VectorStore;
+
+@SpringBootTest
+@Testcontainers
+@TestPropertySource(properties = { "aether.discovery.worker.enabled=false", "aether.discovery.worker.max-attempts=3" })
+class DiscoveryWorkIntegrationTest {
+    @Container
+    @ServiceConnection
+    static final MySQLContainer<?> mysql = new MySQLContainer<>("mysql:8.0");
+
+    @Autowired private KnowledgeAtomService atoms;
+    @Autowired private JdbcTemplate jdbc;
+    @Autowired private PlatformTransactionManager transactions;
+
+    @Autowired private DiscoveryWorkQueue queue;
+    @Autowired private DiscoveryWorker worker;
+    @Autowired private KnowledgeConnectionService connections;
+    @Autowired private KnowledgeConnectionRepository pairs;
+    @MockitoSpyBean private VectorStore index;
+    private final List<Long> fixtures = new ArrayList<>();
+
+    private long create(String text) {
+        long id = atoms.create(new AtomCreateRequest(text, ContentType.TEXT)).getId();
+        fixtures.add(id);
+        return id;
+    }
+
+    @AfterEach
+    void cleanFixtures() {
+        for (long id : fixtures) {
+            jdbc.update("DELETE FROM discovery_work WHERE atom_id=?", id);
+            jdbc.update("DELETE FROM t_knowledge_connection WHERE source_atom_id=? OR target_atom_id=?", id, id);
+            jdbc.update("DELETE FROM t_knowledge_atom WHERE id=?", id);
+            index.remove(id);
+        }
+    }
+
+    private void expire(long id) {
+        jdbc.update("UPDATE discovery_work SET available_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE atom_id=?", id);
+    }
+
+    private int count(long id) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM discovery_work WHERE atom_id=?", Integer.class, id);
+    }
+
+    @Test
+    void durableIntentSharesTheAtomCommitAndLatestVersionWins() {
+        var id = create("synthetic note for committed creation");
+        assertThat(count(id)).isOne();
+        assertThat(jdbc.queryForObject("SELECT target_version FROM discovery_work WHERE atom_id=?", Long.class, id)).isZero();
+        atoms.update(id, new AtomUpdateRequest("synthetic edit before any worker", null), 0L);
+        assertThat(count(id)).isOne();
+        assertThat(jdbc.queryForObject("SELECT target_version FROM discovery_work WHERE atom_id=?", Long.class, id)).isOne();
+        atoms.delete(id, 1L);
+        assertThat(count(id)).isOne();
+        var row = jdbc.queryForMap("SELECT target_version,work_kind,attempts FROM discovery_work WHERE atom_id=?", id);
+        assertThat(row.get("target_version")).isEqualTo(2L);
+        assertThat(row.get("work_kind")).isEqualTo("REMOVE");
+        assertThat(((Number) row.get("attempts")).intValue()).isZero();
+    }
+
+    @Test
+    void rollbackLeavesNeitherAnAtomNorDiscoveryWork() {
+        Long id = new TransactionTemplate(transactions).execute(tx -> {
+            long created = create("synthetic rolled back note");
+            assertThat(count(created)).isOne();
+            tx.setRollbackOnly();
+            return created;
+        });
+        assertThat(count(id)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM t_knowledge_atom WHERE id=?", Integer.class, id)).isZero();
+    }
+    @Test
+    void concurrentClaimAndExpiredLeaseDoNotAcknowledgeEachOther() {
+        long id = create("only one lease for an atom");
+        var one = CompletableFuture.supplyAsync(queue::claim);
+        var two = CompletableFuture.supplyAsync(queue::claim);
+        var claims = List.of(one.join(), two.join()).stream().flatMap(java.util.Optional::stream).toList();
+        assertThat(claims).hasSize(1);
+        var first = claims.getFirst();
+        assertThat(queue.current(first)).isTrue();
+        expire(id);
+        assertThat(queue.current(first)).isFalse();
+        var second = queue.claim().orElseThrow();
+        assertThat(second.attempt()).isEqualTo(2);
+        assertThat(second.token()).isNotEqualTo(first.token());
+        assertThat(queue.finish(first, false, () -> { throw new AssertionError("expired worker"); })).isFalse();
+        queue.failed(first, false);
+        assertThat(queue.current(second)).isTrue();
+        assertThat(queue.finish(second, true, () -> {})).isTrue();
+        assertThat(count(id)).isZero();
+    }
+
+    @Test
+    void aRetiredVersionCannotPublishAndAnAlreadyWrittenPointIsRepaired() {
+        long id = create("first embedding is in flight");
+        var earlier = queue.claim().orElseThrow();
+        atoms.update(id, new AtomUpdateRequest("a later edit must win", null), 0L);
+        var latest = queue.claim().orElseThrow();
+        assertThat(queue.current(earlier)).isFalse();
+        assertThat(queue.finish(earlier, false, () -> { throw new AssertionError("old suggestions"); })).isFalse();
+        assertThat(queue.current(latest)).isTrue();
+        // Simulate an old provider response returning after the new owner finished.
+        assertThat(queue.finish(latest, true, () -> {})).isTrue();
+        assertThat(queue.finish(earlier, true, () -> { throw new AssertionError("late suggestions"); })).isFalse();
+        var repair = queue.claim().orElseThrow();
+        assertThat(repair.version()).isOne();
+        assertThat(repair.removal()).isFalse();
+        atoms.delete(id, 1L);
+        var deletion = queue.claim().orElseThrow();
+        assertThat(deletion.removal()).isTrue();
+        assertThat(queue.finish(repair, true, () -> { throw new AssertionError("deleted source"); })).isFalse();
+        assertThat(queue.claim()).isEmpty();
+        assertThat(queue.finish(deletion, true, () -> {})).isFalse();
+        var redo = queue.claim().orElseThrow();
+        assertThat(redo.removal()).isTrue();
+        assertThat(queue.finish(redo, true, () -> {})).isTrue();
+        assertThat(count(id)).isZero();
+    }
+
+    @Test
+    void backoffQuarantineAndReviewedRedriveAreVersionScoped() {
+        long id = create("repeated provider rejection");
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            var lease = queue.claim().orElseThrow();
+            assertThat(lease.attempt()).isEqualTo(attempt);
+            queue.failed(lease, false);
+            assertThat(queue.claim()).isEmpty();
+            expire(id);
+        }
+        assertThat(queue.claim()).isEmpty();
+        assertThat(queue.redrive(id, 1)).isFalse();
+        assertThat(queue.redrive(id, 0)).isTrue();
+        assertThat(queue.redrive(id, 0)).isFalse();
+        assertThat(queue.claim().orElseThrow().attempt()).isOne();
+    }
+
+    @Test
+    void repeatedCrashesAlsoStopAndAnEditCanReleaseQuarantine() {
+        long id = create("crash instead of a handled failure");
+        for (int i = 1; i <= 3; i++) {
+            assertThat(queue.claim().orElseThrow().attempt()).isEqualTo(i);
+            expire(id);
+        }
+        assertThat(queue.claim()).isEmpty();
+        assertThat(queue.claim()).isEmpty();
+        atoms.update(id, new AtomUpdateRequest("new eligible content", null), 0L);
+        assertThat(queue.redrive(id, 0)).isFalse();
+        var fresh = queue.claim().orElseThrow();
+        assertThat(fresh.version()).isOne();
+        assertThat(fresh.attempt()).isOne();
+    }
+
+    @Test
+    void expiredJobRecoversAfterVectorWriteAndNeverRevivesIgnoredOrManualEdges() {
+        String text = "离线自动关联测试，使用完全相同的合成内容来保证余弦相似度";
+        long a = create(text);
+        long b = create(text);
+        assertThat(worker.runOne()).isTrue();
+        var lost = queue.claim().orElseThrow();
+        assertThat(lost.atomId()).isEqualTo(b);
+        // Simulate process exit after writing the point and before committing a pair.
+        float[] vector = new float[embedding.dimensions()];
+        vector[0] = 1f;
+        index.upsert(b, vector);
+        expire(b);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(worker.runOne()).isFalse();
+        var suggestion = pairs.findByAtomPair(a, b).orElseThrow();
+        assertThat(suggestion.getStatus()).isEqualTo(ConnectionStatus.PENDING);
+        connections.updateStatus(suggestion.getId(), ConnectionStatus.IGNORED);
+        atoms.update(b, new AtomUpdateRequest(text + "。", null), 0L);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(pairs.findByAtomPair(a, b).orElseThrow().getStatus()).isEqualTo(ConnectionStatus.IGNORED);
+        connections.createManual(a, b);
+        atoms.update(a, new AtomUpdateRequest(text + "。", null), 0L);
+        assertThat(worker.runOne()).isTrue();
+        var manual = pairs.findByAtomPair(a, b).orElseThrow();
+        assertThat(manual.getStatus()).isEqualTo(ConnectionStatus.CONFIRMED);
+        assertThat(manual.getOrigin().name()).isEqualTo("MANUAL");
+        assertThat(manual.getId()).isEqualTo(suggestion.getId());
+        assertThat(index.size()).isEqualTo(2);
+        atoms.delete(b, 1L);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(index.size()).isOne();
+        assertThat(count(b)).isZero();
+        assertThat(connections.listForAtom(a, 0, 10).totalElements()).isZero();
+    }
+
+    @Autowired private com.aether.aether_backend.service.embedding.EmbeddingClient embedding;
+
+    @Test
+    void failureInsidePairCommitRollsBackBothTheEdgeAndAcknowledgement() {
+        long a = create("synthetic first endpoint");
+        long b = create("synthetic second endpoint");
+        var job = queue.claim().orElseThrow();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> queue.finish(job, true, () -> {
+            connections.createManual(a, b);
+            throw new IllegalStateException("simulated failed commit");
+        })).isInstanceOf(IllegalStateException.class);
+        assertThat(pairs.findByAtomPair(a, b)).isEmpty();
+        assertThat(count(job.atomId())).isOne();
+        expire(job.atomId());
+        assertThat(worker.runOne()).isTrue();
+        assertThat(worker.runOne()).isTrue();
+        assertThat(worker.runOne()).isFalse();
+    }
+
+    @Test
+    void typeOnlyEditWhileWorkIsPendingConvergesOnTheCurrentRevision() {
+        long id = create("synthetic pending text with a type edit");
+        atoms.update(id, new AtomUpdateRequest(null, ContentType.MARKDOWN), 0L);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(jdbc.queryForObject("SELECT target_version FROM discovery_work WHERE atom_id=?", Long.class, id)).isOne();
+        assertThat(worker.runOne()).isTrue();
+        assertThat(queue.claim()).isEmpty();
+        assertThat(index.size()).isOne();
+    }
+
+    @Test
+    void aSearchFinishingOutOfOrderCannotHideTheOnlyPossibleMatch() throws Exception {
+        String text = "两条相同的合成笔记。先写入的一条必须能被后来者匹配。";
+        long first = create(text);
+        long second = create(text);
+        var searched = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var pauseOnce = new AtomicBoolean(true);
+        org.mockito.Mockito.doAnswer(call -> {
+            Object result = call.callRealMethod();
+            if (pauseOnce.getAndSet(false)) {
+                // This search ran before the second point existed. It can never see it.
+                searched.countDown();
+                if (!release.await(15, TimeUnit.SECONDS)) throw new AssertionError("second worker stalled");
+            }
+            return result;
+        }).when(index).search(org.mockito.ArgumentMatchers.any(float[].class), org.mockito.ArgumentMatchers.anyInt());
+
+        var slow = CompletableFuture.supplyAsync(worker::runOne);
+        try {
+            assertThat(searched.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(worker.runOne()).isTrue();
+        } finally {
+            release.countDown();
+            assertThat(slow.get(10, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(worker.runOne()).isFalse();
+        assertThat(pairs.findByAtomPair(first, second)).isPresent();
+        assertThat(connections.listForAtom(first, 0, 10).totalElements()).isOne();
+    }
+
+    @Test
+    void stalePointForAPendingEditOrDeletionCannotCreateASuggestion() {
+        String text = "旧的向量仍可被搜索到，待处理的改动或删除必须阻止关联。";
+        long first = create(text);
+        long second = create(text);
+        assertThat(worker.runOne()).isTrue();
+        atoms.update(first, new AtomUpdateRequest("completely different replacement", null), 0L);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(pairs.findByAtomPair(first, second)).isEmpty();
+        atoms.delete(first, 1L);
+        atoms.update(second, new AtomUpdateRequest(text + "。", null), 0L);
+        var unavailable = queue.claim().orElseThrow();
+        assertThat(unavailable.atomId()).isEqualTo(first);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(pairs.findByAtomPair(first, second)).isEmpty();
+        expire(first);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(index.size()).isOne();
+    }
+}

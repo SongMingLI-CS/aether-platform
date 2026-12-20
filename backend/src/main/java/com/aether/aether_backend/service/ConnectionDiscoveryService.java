@@ -1,22 +1,18 @@
 package com.aether.aether_backend.service;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.function.LongPredicate;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.event.TransactionPhase;
-import org.springframework.transaction.event.TransactionalEventListener;
 
 import com.aether.aether_backend.domain.ConnectionStatus;
 import com.aether.aether_backend.domain.KnowledgeAtom;
 import com.aether.aether_backend.domain.KnowledgeConnection;
-import com.aether.aether_backend.domain.event.AtomCreatedEvent;
-import com.aether.aether_backend.domain.event.AtomDeletedEvent;
-import com.aether.aether_backend.domain.event.AtomUpdatedEvent;
 import com.aether.aether_backend.domain.event.ConnectionDiscoveredEvent;
 import com.aether.aether_backend.dto.ConnectionResponse;
 import com.aether.aether_backend.repository.KnowledgeAtomRepository;
@@ -38,7 +34,6 @@ import com.aether.aether_backend.service.vectorstore.VectorStore;
 public class ConnectionDiscoveryService {
 
     private static final Logger log = LoggerFactory.getLogger(ConnectionDiscoveryService.class);
-    private static final int SNIPPET_LENGTH = 60;
 
     private final KnowledgeAtomRepository atomRepository;
     private final KnowledgeConnectionRepository connectionRepository;
@@ -64,44 +59,49 @@ public class ConnectionDiscoveryService {
         this.eventPublisher = eventPublisher;
     }
 
-    @Async
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-    public void onAtomCreated(AtomCreatedEvent event) {
-        processAtom(event.atomId());
-    }
-
-    @Async
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-    public void onAtomUpdated(AtomUpdatedEvent event) {
-        processAtom(event.atomId());
-    }
-
-    @Async
-    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-    public void onAtomDeleted(AtomDeletedEvent event) {
-        vectorStore.remove(event.atomId());
-        log.info(">>> Discovery: atom {} removed from vector store.", event.atomId());
-    }
-
-    /**
-     * Embeds + indexes the atom and searches for similar existing atoms.
-     * Kept public (non-event path) so tests and batch jobs can run it directly.
-     */
+    /** Explicit single-atom path for tests and offline maintenance. */
     public void processAtom(long atomId) {
         KnowledgeAtom atom = atomRepository.findById(atomId).orElse(null);
-        if (atom == null) {
-            log.warn("Discovery skipped: atom {} not found.", atomId);
-            return;
+        if (atom == null) return;
+        float[] vector = embed(atom);
+        if (index(atomId, vector)) saveSuggestions(atomId, search(vector), id -> true);
+    }
+
+    float[] embed(KnowledgeAtom atom) {
+        return embeddingClient.embed(atom.getContentText());
+    }
+
+    void remove(long atomId) {
+        vectorStore.remove(atomId);
+    }
+
+    boolean index(long atomId, float[] vector) {
+        if (!VectorStore.hasSignal(vector)) {
+            remove(atomId);
+            return false;
         }
-
-        float[] vector = embeddingClient.embed(atom.getContentText());
         vectorStore.upsert(atomId, vector);
+        return true;
+    }
 
-        List<ScoredAtom> hits = vectorStore.search(vector, topK);
+    List<ScoredAtom> search(float[] vector) {
+        if (topK < 1) return List.of();
+        // The newly upserted source is usually its own nearest neighbour.
+        int limit = Math.addExact(topK, 1);
+        var matches = vectorStore.search(vector, limit);
+        // Bound the endpoint locks even if a provider overreturns. The best
+        // matches remain usable and saveSuggestions still caps non-self edges.
+        return matches.size() > limit ? matches.subList(0, limit) : matches;
+    }
+
+    void saveSuggestions(long atomId, List<ScoredAtom> hits, LongPredicate candidateReady) {
+        var seen = new HashSet<Long>();
         int created = 0;
         int skipped = 0;
         for (ScoredAtom hit : hits) {
-            if (hit.atomId() == atomId || hit.score() < minSimilarity) {
+            if (created >= topK) break;
+            if (hit.atomId() == atomId || !Double.isFinite(hit.score()) || hit.score() <= 0 ||
+                    hit.score() < minSimilarity || !seen.add(hit.atomId()) || !candidateReady.test(hit.atomId())) {
                 continue;
             }
             // Defensive: ignore hits whose atom no longer exists (e.g. soft-deleted).
@@ -115,23 +115,14 @@ public class ConnectionDiscoveryService {
                 skipped++;
                 continue;
             }
-            String sourceSnippet = snippet(sourceId == atomId ? atom.getContentText() : hitAtom.getContentText());
-            String targetSnippet = snippet(targetId == atomId ? atom.getContentText() : hitAtom.getContentText());
-            String reason = "「" + sourceSnippet + "」与「" + targetSnippet + "」内容语义相近，疑似相关";
+            String reason = "内容语义相近，疑似相关";
             KnowledgeConnection saved = connectionRepository.save(new KnowledgeConnection(
                     sourceId, targetId, hit.score(), ConnectionStatus.PENDING, reason));
             eventPublisher.publishEvent(new ConnectionDiscoveredEvent(
-                    ConnectionResponse.from(saved, sourceSnippet, targetSnippet)));
+                    ConnectionResponse.from(saved, "", "")));
             created++;
         }
         log.info(">>> Discovery: atom {} embedded+indexed; {} new connection(s), {} skipped/existing",
                 atomId, created, skipped);
-    }
-
-    private String snippet(String text) {
-        if (text == null) {
-            return "";
-        }
-        return text.length() <= SNIPPET_LENGTH ? text : text.substring(0, SNIPPET_LENGTH) + "…";
     }
 }

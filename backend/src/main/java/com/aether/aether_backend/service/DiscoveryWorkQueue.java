@@ -1,0 +1,198 @@
+package com.aether.aether_backend.service;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.Collections;
+import java.util.stream.Stream;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.event.EventListener;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+
+import com.aether.aether_backend.domain.event.AtomCreatedEvent;
+import com.aether.aether_backend.domain.event.AtomDeletedEvent;
+import com.aether.aether_backend.domain.event.AtomUpdatedEvent;
+
+/**
+ * Durable outbox for the desired vector state. Writers lock the atom before
+ * the work row. Claim never waits on an atom. Deadlines use the database clock.
+ * No provider call runs inside these short transactions.
+ */
+@Service
+public class DiscoveryWorkQueue {
+    public record Lease(long atomId, long version, boolean removal, String token, int attempt) {}
+    private record Target(long version, boolean removal) {}
+    private record Ownership(boolean owned, boolean recheck, boolean active, boolean quarantined) {}
+
+    private final JdbcTemplate jdbc;
+    private final int leaseSeconds;
+    private final int maxAttempts;
+
+    public DiscoveryWorkQueue(JdbcTemplate jdbc,
+            @Value("${aether.discovery.worker.lease-seconds:120}") int leaseSeconds,
+            @Value("${aether.discovery.worker.max-attempts:6}") int maxAttempts) {
+        this.jdbc = jdbc;
+        if (leaseSeconds < 1 || leaseSeconds > 86400 || maxAttempts < 1 || maxAttempts > 30) {
+            throw new IllegalArgumentException("Invalid discovery worker limits");
+        }
+        this.leaseSeconds = leaseSeconds;
+        this.maxAttempts = maxAttempts;
+    }
+
+    @EventListener
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void created(AtomCreatedEvent event) { record(event.atomId()); }
+
+    @EventListener
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void updated(AtomUpdatedEvent event) { record(event.atomId()); }
+
+    @EventListener
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void deleted(AtomDeletedEvent event) { record(event.atomId()); }
+
+    private Target target(long id) {
+        // Include soft deletes and the version written by @SQLDelete.
+        return jdbc.queryForObject("SELECT version,is_deleted FROM t_knowledge_atom WHERE id=? FOR UPDATE",
+                (row, n) -> new Target(row.getLong(1), row.getBoolean(2)), id);
+    }
+
+    private void record(long id) {
+        Target actual = target(id);
+        String kind = actual.removal() ? "REMOVE" : "INDEX";
+        jdbc.update("""
+                INSERT INTO discovery_work(atom_id,target_version,work_kind,available_at,enqueued_at)
+                VALUES(?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
+                ON DUPLICATE KEY UPDATE target_version=?,work_kind=?,available_at=UTC_TIMESTAMP(6),
+                    enqueued_at=UTC_TIMESTAMP(6),lease_id=NULL,attempts=0,quarantined=0,recheck=0,index_ready=0
+                """, id, actual.version(), kind, actual.version(), kind);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public Optional<Lease> claim() {
+        String token = UUID.randomUUID().toString();
+        List<Lease> rows = jdbc.query("""
+                SELECT atom_id,target_version,work_kind,attempts FROM discovery_work
+                WHERE quarantined=0 AND available_at<=UTC_TIMESTAMP(6)
+                ORDER BY available_at, atom_id LIMIT 1 FOR UPDATE SKIP LOCKED
+                """, (r, n) -> new Lease(r.getLong(1), r.getLong(2), "REMOVE".equals(r.getString(3)),
+                token, r.getInt(4) + 1));
+        if (rows.isEmpty()) return Optional.empty();
+        Lease job = rows.getFirst();
+        if (job.attempt() > maxAttempts) {
+            // Also bound the case where a worker repeatedly dies before reporting failure.
+            jdbc.update("UPDATE discovery_work SET quarantined=1,index_ready=0,lease_id=NULL WHERE atom_id=?", job.atomId());
+            return Optional.empty();
+        }
+        jdbc.update("""
+                UPDATE discovery_work SET lease_id=?,attempts=?,recheck=0,index_ready=0,
+                    available_at=TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(6)) WHERE atom_id=?
+                """, token, job.attempt(), leaseSeconds, job.atomId());
+        return Optional.of(job);
+    }
+
+    public boolean current(Lease job) {
+        return jdbc.queryForObject("""
+                SELECT COUNT(*) FROM discovery_work w JOIN t_knowledge_atom a ON a.id=w.atom_id
+                WHERE w.atom_id=? AND w.target_version=? AND a.version=w.target_version
+                  AND w.lease_id=? AND w.available_at>UTC_TIMESTAMP(6) AND w.recheck=0
+                  AND w.quarantined=0 AND a.is_deleted=?
+                """, Integer.class, job.atomId(), job.version(), job.token(), job.removal()) == 1;
+    }
+
+    /** Publish readiness after the confirmed upsert, before taking the search snapshot.
+     * A later worker can now see this point even if this search returns last. */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean indexed(Lease job) {
+        if (job.removal()) throw new IllegalArgumentException("Removal has no indexed point");
+        if (!validOrRepair(job, true)) return false;
+        return jdbc.update("UPDATE discovery_work SET index_ready=1 WHERE atom_id=? AND lease_id=?",
+                job.atomId(), job.token()) == 1;
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public boolean candidateReady(long id) {
+        return jdbc.queryForObject("""
+                SELECT COUNT(*) FROM t_knowledge_atom a WHERE a.id=? AND a.is_deleted=0
+                AND NOT EXISTS (
+                    SELECT 1 FROM discovery_work w WHERE w.atom_id=a.id
+                      AND (w.index_ready=0 OR w.target_version<>a.version OR w.work_kind<>'INDEX'
+                           OR w.recheck=1 OR w.quarantined=1 OR w.lease_id IS NULL
+                           OR w.available_at<=UTC_TIMESTAMP(6))
+                )
+                """, Integer.class, id) == 1;
+    }
+
+    private boolean validOrRepair(Lease job, boolean touchedVector) {
+        Target actual = target(job.atomId());
+        List<Ownership> rows = jdbc.query("""
+                SELECT lease_id, recheck, available_at>UTC_TIMESTAMP(6), quarantined
+                FROM discovery_work WHERE atom_id=? FOR UPDATE
+                """, (r, n) -> new Ownership(job.token().equals(r.getString(1)), r.getBoolean(2),
+                r.getBoolean(3), r.getBoolean(4)), job.atomId());
+        if (rows.isEmpty()) {
+            // A late vector write may have followed a successful newer worker.
+            if (touchedVector) record(job.atomId());
+            return false;
+        }
+        Ownership owner = rows.getFirst();
+        if (!owner.owned()) {
+            // Never clear, shorten or replace another worker's lease or quarantine.
+            if (touchedVector && !owner.quarantined()) {
+                jdbc.update("UPDATE discovery_work SET recheck=1 WHERE atom_id=? AND lease_id IS NOT NULL", job.atomId());
+            }
+            return false;
+        }
+        if (owner.recheck() || actual.version() != job.version() || actual.removal() != job.removal()) {
+            record(job.atomId());
+            return false;
+        }
+        return owner.active() && !owner.quarantined();
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean finish(Lease job, boolean touchedVector, Runnable saveSuggestions) {
+        return finish(job, touchedVector, List.of(), saveSuggestions);
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean finish(Lease job, boolean touchedVector, List<Long> candidates, Runnable saveSuggestions) {
+        if (!candidates.isEmpty()) {
+            // Serialize overlapping pairs in primary-key order. Take all atom locks
+            // before the work lock so the second reader observes the first commit.
+            var ids = Stream.concat(Stream.of(job.atomId()), candidates.stream()).distinct().sorted().toList();
+            String bindings = String.join(",", Collections.nCopies(ids.size(), "?"));
+            jdbc.queryForList("SELECT id FROM t_knowledge_atom FORCE INDEX (PRIMARY) WHERE id IN ("
+                    + bindings + ") ORDER BY id FOR UPDATE", Long.class, ids.toArray());
+        }
+        if (!validOrRepair(job, touchedVector)) return false;
+        saveSuggestions.run();
+        int removed = jdbc.update("DELETE FROM discovery_work WHERE atom_id=? AND lease_id=? AND target_version=?",
+                job.atomId(), job.token(), job.version());
+        if (removed != 1) throw new IllegalStateException("Discovery ownership changed");
+        return true;
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void failed(Lease job, boolean touchedVector) {
+        if (!validOrRepair(job, touchedVector)) return;
+        int delay = Math.min(300, 5 << Math.min(6, job.attempt() - 1));
+        jdbc.update("""
+                UPDATE discovery_work SET lease_id=NULL,index_ready=0,quarantined=?,
+                    available_at=TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(6)) WHERE atom_id=? AND lease_id=?
+                """, job.attempt() >= maxAttempts, delay, job.atomId(), job.token());
+    }
+
+    /** Requeue a reviewed failure, never an active or newer version. */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean redrive(long atomId, long version) {
+        return jdbc.update("""
+                UPDATE discovery_work SET attempts=0,quarantined=0,recheck=0,index_ready=0,available_at=UTC_TIMESTAMP(6)
+                WHERE atom_id=? AND target_version=? AND quarantined=1 AND lease_id IS NULL
+                """, atomId, version) == 1;
+    }
+}

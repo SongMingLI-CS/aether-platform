@@ -10,7 +10,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.context.event.EventListener;
+import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -54,7 +54,7 @@ public class ConnectionStreamService {
         return emitter;
     }
 
-    @EventListener
+    @TransactionalEventListener(fallbackExecution = true)
     public void onConnectionDiscovered(ConnectionDiscoveredEvent event) {
         if (emitters.isEmpty()) {
             return;

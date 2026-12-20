@@ -6,6 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
+import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
 import com.aether.aether_backend.domain.KnowledgeAtom;
@@ -35,17 +36,36 @@ public class EmbeddingIndexInitializer {
         this.vectorStore = vectorStore;
     }
 
+    @Order(0)
     @EventListener(ApplicationReadyEvent.class)
     public void indexExistingAtoms() {
-        if (vectorStore.size() > 0) {
-            log.info("Vector store already contains {} item(s); skip boot index.", vectorStore.size());
+        final int existing;
+        try {
+            existing = vectorStore.size();
+        } catch (IllegalStateException unavailable) {
+            log.warn("Vector metadata unavailable or incompatible. Boot indexing skipped, text search is available.");
+            return;
+        }
+        if (existing > 0) {
+            log.info("Vector store already contains {} item(s); skip boot index.", existing);
             return;
         }
         List<KnowledgeAtom> atoms = atomRepository.findAll();
+        int indexed = 0;
         for (KnowledgeAtom atom : atoms) {
-            vectorStore.upsert(atom.getId(), embeddingClient.embed(atom.getContentText()));
+            try {
+                float[] vector = embeddingClient.embed(atom.getContentText());
+                if (VectorStore.hasSignal(vector)) {
+                    vectorStore.upsert(atom.getId(), vector);
+                    indexed++;
+                }
+            } catch (IllegalStateException | org.springframework.web.client.RestClientException invalid) {
+                log.warn("Boot indexing stopped at atom {} ({}). Text search is available.",
+                        atom.getId(), invalid.getClass().getSimpleName());
+                return;
+            }
         }
         log.info("Vector store boot index complete: {} atom(s) embedded ({} dims).",
-                atoms.size(), embeddingClient.dimensions());
+                indexed, embeddingClient.dimensions());
     }
 }
