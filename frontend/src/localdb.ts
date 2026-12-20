@@ -451,10 +451,14 @@ export async function invalidateAtom(id: number, library: Library, deletion?: Pe
 export async function cacheConnection(edge: ConnectionResponse, library: Library) {
   return transact('readwrite', async ({ meta, atoms, connections }) => {
     const current = await mirror(meta)
-    if (current.changed || !sameLibrary(current.library, library)) return
-    if (await request(atoms.getKey(edge.sourceAtomId)) && await request(atoms.getKey(edge.targetAtomId))) {
-      connections.put(safeConnection(edge))
-      saveMirror(meta, current)
+    if (current.changed || !sameLibrary(current.library, library)) return 'changed' as const
+    if (!await request(atoms.getKey(edge.sourceAtomId)) || !await request(atoms.getKey(edge.targetAtomId))) {
+      return 'missing' as const
     }
+    connections.put(safeConnection(edge))
+    saveMirror(meta, current)
+    // transact resolves only after the edge and revision have both committed.
+    // An incomplete mirror cannot certify what was visible in the current view.
+    return current.lastSyncAt ? 'committed' as const : 'incomplete' as const
   })
 }

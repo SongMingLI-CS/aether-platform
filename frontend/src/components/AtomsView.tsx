@@ -6,6 +6,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import type { AtomComposer } from './useAtomComposer'
 import { deleteAtom, listAtomConnections, listAtoms, ListChanged, selectedAtom } from '../api'
 import { ApiError, VersionCheckUnavailable } from '../transport'
+import { isConnectionUpdate } from '../sync'
 import type { AtomResponse, ConnectionResponse, ContentType } from '../types'
 import {
   AlertIcon,
@@ -27,7 +28,8 @@ interface Snackbar {
   message: string
 }
 
-export default function AtomsView({ composer, selectedId, onBack }: {
+export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
+  readOnly: boolean
   composer: AtomComposer
   selectedId?: number
   onBack: () => void
@@ -71,10 +73,7 @@ export default function AtomsView({ composer, selectedId, onBack }: {
 
   const [snack, setSnack] = useState<Snackbar | null>(null)
   const [edgeRevision, setEdgeRevision] = useState(0)
-  const linking = useConnectionSelection((message, saved) => {
-    showSnack({ message })
-    if (saved) setEdgeRevision(n => n + 1)
-  })
+  const linking = useConnectionSelection(readOnly, message => showSnack({ message }))
   const resetLink = linking.reset
   const snackTimer = useRef<number | null>(null)
 
@@ -104,7 +103,11 @@ export default function AtomsView({ composer, selectedId, onBack }: {
   }, [keyword])
 
   useEffect(() => {
-    const reload = () => {
+    const reload = (event: Event) => {
+      if (isConnectionUpdate(event)) {
+        setEdgeRevision(n => n + 1)
+        return
+      }
       queryVersion.current++
       setAtoms([])
       setTotal(0)
@@ -159,6 +162,13 @@ export default function AtomsView({ composer, selectedId, onBack }: {
     setDropTargetId(null)
     load()
   }, [load, resetLink])
+
+  useEffect(() => {
+    if (!readOnly) return
+    setConfirmDelete(null)
+    setDragId(null)
+    setDropTargetId(null)
+  }, [readOnly])
 
   const loadMore = useCallback(() => {
     if (selectedId !== undefined || loading || loadingMore || !hasMore) return
@@ -260,7 +270,7 @@ export default function AtomsView({ composer, selectedId, onBack }: {
   }
 
   async function handleDelete(atom: AtomResponse) {
-    if (deleting.current) return
+    if (readOnly || deleting.current) return
     deleting.current = true
     setDeleteBusy(true)
     setConfirmDelete(null)
@@ -395,7 +405,7 @@ export default function AtomsView({ composer, selectedId, onBack }: {
         <span className="count">{t('common.total', { total })}</span>
       </div>
 
-      {confirmDelete && <dialog ref={deleteDialog} className="connection-dialog" aria-labelledby="delete-title"
+      {!readOnly && confirmDelete && <dialog ref={deleteDialog} className="connection-dialog" aria-labelledby="delete-title"
         onCancel={() => setConfirmDelete(null)}>
         <h2 id="delete-title">{t('atoms.deleteTitle')}</h2>
         <p className="connection-preview"><strong>#{confirmDelete.id} · v{confirmDelete.version}</strong> {confirmDelete.contentText}</p>
@@ -442,7 +452,7 @@ export default function AtomsView({ composer, selectedId, onBack }: {
                   >
                     <div
                       className={`atom-item${dragId === atom.id ? ' dragging' : ''}${dropTargetId === atom.id ? ' drop-target' : ''}`}
-                      draggable={atom.id > 0 && !linking.busy && !linking.sourceId}
+                      draggable={!readOnly && atom.id > 0 && !linking.busy && !linking.sourceId}
                       onDragStart={(e) => handleDragStart(e, atom)}
                       onDragOver={(e) => handleDragOver(e, atom.id)}
                       onDragLeave={() => setDropTargetId((cur) => (cur === atom.id ? null : cur))}
@@ -468,7 +478,7 @@ export default function AtomsView({ composer, selectedId, onBack }: {
                         </button>
                         {atom.id > 0 && <div className="atom-actions">
                           {selectedId === undefined && <button type="button" className="btn ghost link-atom"
-                            disabled={linking.busy || linking.sourceId === atom.id}
+                            disabled={readOnly || linking.busy || linking.sourceId === atom.id}
                             aria-pressed={linking.sourceId === atom.id}
                             onClick={() => linking.pick(atom)}>
                             <LinkIcon size={16} />
@@ -480,7 +490,7 @@ export default function AtomsView({ composer, selectedId, onBack }: {
                           </button>
                           <button
                             className="btn danger square"
-                            disabled={deleteBusy || linking.busy}
+                            disabled={readOnly || deleteBusy || linking.busy}
                             onClick={() => setConfirmDelete(atom)}
                             title={t('common.delete')}
                             aria-label={t('common.delete')}

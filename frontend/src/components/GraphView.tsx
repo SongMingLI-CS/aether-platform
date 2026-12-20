@@ -3,7 +3,8 @@ import CatalogueRefresh from './CatalogueRefresh'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import ForceGraph2D from 'react-force-graph-2d'
 import type { ForceGraphMethods, LinkObject, NodeObject } from 'react-force-graph-2d'
-import { listAtomConnections, loadGraph, updateConnectionStatus } from '../api'
+import { loadGraph, updateConnectionStatus } from '../api'
+import { isConnectionUpdate } from '../sync'
 import type { AtomResponse, ConnectionResponse, ConnectionStatus } from '../types'
 import type { TranslationKey } from '../i18n'
 import { AlertIcon, CheckIcon, CrosshairIcon, LinkIcon, NetworkIcon, RefreshIcon, SearchIcon, XIcon } from './Icons'
@@ -80,7 +81,7 @@ function truncate(text: string, max: number): string {
   return collapsed.length > max ? `${collapsed.slice(0, max)}…` : collapsed
 }
 
-export default function GraphView() {
+export default function GraphView({ readOnly }: { readOnly: boolean }) {
   const { t, resolvedTheme, settings } = useSettings()
 
   const [atoms, setAtoms] = useState<AtomResponse[]>([])
@@ -90,17 +91,18 @@ export default function GraphView() {
   const [reloadKey, setReloadKey] = useState(0)
   const [statusFilter, setStatusFilter] = useState<ConnectionStatus | ''>('')
   const queryVersion = useRef(0)
-  const drawerVersion = useRef(0)
+  const loadedAtoms = useRef<AtomResponse[] | null>(null)
   const [drawer, setDrawer] = useState<Drawer>(null)
-  const [drawerConnections, setDrawerConnections] = useState<ConnectionResponse[]>([])
-  const [drawerLoading, setDrawerLoading] = useState(false)
+  const [updating, setUpdating] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  // The graph already includes both complete streams. Derive the drawer from
+  // the very same snapshot so an older detail request cannot undo a refresh.
+  const drawerConnections = useMemo(() => drawer?.kind === 'atom' ? connections.filter(edge =>
+    edge.sourceAtomId === drawer.atom.id || edge.targetAtomId === drawer.atom.id).slice(0, PAGE_SIZE) : [], [connections, drawer])
   const [searchQuery, setSearchQuery] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
   const [connectMode, setConnectMode] = useState(false)
-  const linking = useConnectionSelection((message, saved) => {
-    showSnack(message)
-    if (saved) setReloadKey(k => k + 1)
-  })
+  const linking = useConnectionSelection(readOnly, showSnack)
   const resetLink = linking.reset
   const [snack, setSnack] = useState<string | null>(null)
 
@@ -124,6 +126,13 @@ export default function GraphView() {
     lastClickRef.current = null
   }, [connectMode, statusFilter, reloadKey, resetLink])
 
+  useEffect(() => {
+    if (!readOnly) return
+    setConnectMode(false)
+    dragSourceRef.current = dropTargetRef.current = null
+    if (connectLineRef.current) connectLineRef.current.style.display = 'none'
+  }, [readOnly])
+
   const [size, setSize] = useState({ width: 0, height: 0 })
   const [palette, setPalette] = useState<Palette>(readPalette)
 
@@ -145,11 +154,36 @@ export default function GraphView() {
   }, [])
 
   useEffect(() => {
-    const invalidate = () => {
-      queryVersion.current++
-      drawerVersion.current++
+    const invalidate = (event?: Event) => {
+      const version = ++queryVersion.current
+      const shown = loadedAtoms.current
+      if (event && isConnectionUpdate(event) && shown) {
+        // Read both streams under the normal graph revision checks. Preserve
+        // selection only if the displayed notes still match that snapshot.
+        const isCurrent = () => version === queryVersion.current
+        setRefreshing(true)
+        void loadGraph(isCurrent).then(data => {
+          if (!isCurrent()) return
+          const next = new Map(data.atoms.map(atom => [atom.id, atom]))
+          if (next.size !== shown.length || shown.some(atom => {
+            const fresh = next.get(atom.id)
+            return !fresh || fresh.version !== atom.version || fresh.contentText !== atom.contentText ||
+              fresh.contentType !== atom.contentType || fresh.updatedAt !== atom.updatedAt
+          })) return invalidate()
+          setConnections(data.connections)
+          setDrawer(current => {
+            if (current?.kind !== 'connection') return current
+            const edge = data.connections.find(row => row.id === current.connection.id &&
+              row.sourceAtomId === current.connection.sourceAtomId && row.targetAtomId === current.connection.targetAtomId)
+            return edge ? { kind: 'connection', connection: edge } : null
+          })
+          setRefreshing(false)
+        }).catch(() => { if (isCurrent()) invalidate() })
+        return
+      }
+      loadedAtoms.current = null
+      setRefreshing(false)
       setDrawer(null)
-      setDrawerConnections([])
       setSearchOpen(false)
       setAtoms([])
       setConnections([])
@@ -166,7 +200,8 @@ export default function GraphView() {
     setLoading(true)
     setError(null)
     setDrawer(null)
-    setDrawerConnections([])
+    loadedAtoms.current = null
+    setRefreshing(false)
     setAtoms([])
     setConnections([])
     autoFitRef.current = false
@@ -177,6 +212,7 @@ export default function GraphView() {
     void loadGraph(isCurrent)
       .then(data => {
         if (!isCurrent()) return
+        loadedAtoms.current = data.atoms
         setAtoms(data.atoms)
         setConnections(data.connections)
       })
@@ -184,7 +220,7 @@ export default function GraphView() {
       .finally(() => { if (isCurrent()) setLoading(false) })
     return () => {
       queryVersion.current++
-      drawerVersion.current++
+      loadedAtoms.current = null
     }
   }, [reloadKey])
 
@@ -234,20 +270,10 @@ export default function GraphView() {
   }, [searchQuery, atoms])
 
   function openDrawer(atom: AtomResponse) {
-    const version = ++drawerVersion.current
-    const isCurrent = () => version === drawerVersion.current
     setDrawer({ kind: 'atom', atom })
-    setDrawerConnections([])
-    setDrawerLoading(atom.id > 0)
-    if (atom.id < 0) return
-    listAtomConnections(atom.id, { page: 0, size: PAGE_SIZE })
-      .then(data => { if (isCurrent()) setDrawerConnections(data.content) })
-      .catch(() => { if (isCurrent()) setDrawerConnections([]) })
-      .finally(() => { if (isCurrent()) setDrawerLoading(false) })
   }
 
   function openConnectionDrawer(connection: ConnectionResponse) {
-    drawerVersion.current++
     setDrawer({ kind: 'connection', connection })
   }
 
@@ -289,16 +315,11 @@ export default function GraphView() {
   }
 
   function handleConnectionStatus(id: number, status: ConnectionStatus) {
-    const version = queryVersion.current
-    const request = drawerVersion.current
-    updateConnectionStatus(id, status)
-      .then((updated) => {
-        if (queryVersion.current !== version) return
-        setConnections((prev) => prev.map((c) => (c.id === id ? updated : c)))
-        if (request === drawerVersion.current) setDrawer(current =>
-          current?.kind === 'connection' && current.connection.id === id ? { kind: 'connection', connection: updated } : current)
-      })
-      .catch((err: Error) => showSnack(err.message))
+    if (readOnly || updating || refreshing) return
+    setUpdating(true)
+    void updateConnectionStatus(id, status)
+      .catch(() => showSnack(t('connections.unverified')))
+      .finally(() => setUpdating(false))
   }
 
   useEffect(() => {
@@ -465,7 +486,7 @@ export default function GraphView() {
   }
 
   function onNodeDrag(node: NodeDatum) {
-    if (!connectMode || linking.sourceId || linking.busy) return
+    if (readOnly || !connectMode || linking.sourceId || linking.busy) return
     dragSourceRef.current = node
     const target = nearestNodeTo(node)
     dropTargetRef.current = target
@@ -473,7 +494,7 @@ export default function GraphView() {
   }
 
   function onNodeDragEnd(node: NodeDatum) {
-    if (!connectMode) return
+    if (readOnly || !connectMode) return
     const source = dragSourceRef.current ?? node
     const target = dropTargetRef.current
     dragSourceRef.current = null
@@ -570,6 +591,7 @@ export default function GraphView() {
         <div className="graph-actions">
           <button
             className={connectMode ? 'btn ghost active' : 'btn ghost'}
+            disabled={readOnly}
             onClick={() => setConnectMode((v) => !v)}
             aria-pressed={connectMode}
           >
@@ -689,9 +711,7 @@ export default function GraphView() {
 
               <section className="graph-drawer-section">
                 <h3>{t('atoms.connections')}</h3>
-                {drawerLoading ? (
-                  <div className="empty">{t('atoms.loadingConnections')}</div>
-                ) : drawerConnections.length === 0 ? (
+                {drawerConnections.length === 0 ? (
                   <div className="empty">{t('atoms.noConnections')}</div>
                 ) : (
                   drawerConnections.map((c) => (
@@ -796,6 +816,7 @@ export default function GraphView() {
                   <div className="conn-actions">
                     <button
                       className="btn primary"
+                      disabled={readOnly || updating || refreshing}
                       onClick={() => handleConnectionStatus(drawer.connection.id, 'CONFIRMED')}
                     >
                       <CheckIcon size={16} />
@@ -803,6 +824,7 @@ export default function GraphView() {
                     </button>
                     <button
                       className="btn"
+                      disabled={readOnly || updating || refreshing}
                       onClick={() => handleConnectionStatus(drawer.connection.id, 'IGNORED')}
                     >
                       <XIcon size={16} />

@@ -1,5 +1,5 @@
 import {
-  acknowledge, beginDeletion, bindLocalDraft, deferDelivery, finishDeletion, getMirror, invalidateAtom,
+  acknowledge, beginDeletion, bindLocalDraft, cacheConnection, deferDelivery, finishDeletion, getMirror, invalidateAtom,
   listDeletions, listMutations, observeLibrary, replaceMirror, type PendingDelete,
   sameLibrary, transition, type Library, type LocalMutation, type Mirror, type Pending,
 } from './localdb'
@@ -7,6 +7,7 @@ import {
   ApiError, InvalidResponse, VersionCheckUnavailable, createAtomRaw, currentAtom, deleteAtomRaw,
   deleteWithReceipt, deletionConfirmed, fetchMirror, isOfflineError, readCapabilities, receipt,
 } from './transport'
+import type { ConnectionResponse } from './types'
 
 export interface SyncSnapshot {
   status: 'idle' | 'syncing' | 'offline' | 'error' | 'changed'
@@ -45,9 +46,24 @@ function mirrorChannel() {
   return channel
 }
 
-export function notifyMirror(local = true) {
-  if (local) window.dispatchEvent(new Event('aether:mirror-updated'))
+// Only a signal created after the local cache check may bypass a full reset.
+// Cross-window refreshes and ordinary DOM events never carry that authority.
+const connectionEvents = new WeakSet<Event>()
+export const isConnectionUpdate = (event: Event) => connectionEvents.has(event)
+
+function broadcast(local: boolean, connectionsOnly = false) {
+  if (local) {
+    const event = connectionsOnly
+      ? new CustomEvent('aether:mirror-updated', { detail: 'connections' })
+      : new Event('aether:mirror-updated')
+    if (connectionsOnly) connectionEvents.add(event)
+    try { window.dispatchEvent(event) } finally { connectionEvents.delete(event) }
+  }
   try { mirrorChannel()?.postMessage('refresh') } catch { /* optional cross-tab refresh */ }
+}
+
+export function notifyMirror(local = true) {
+  broadcast(local)
 }
 
 function emit(patch: Partial<SyncSnapshot>) {
@@ -62,7 +78,7 @@ export function subscribe(listener: Listener): () => void {
 }
 
 async function refresh(status: SyncSnapshot['status']) {
-  const [mirror, items, deletions] = await Promise.all([getMirror(), listMutations(), listDeletions()])
+  const [mirror, items, deletions] = await Promise.all([accessMirror(), listMutations(), listDeletions()])
   libraryChanged = mirror.changed
   emit({
     status: mirror.changed ? 'changed' : status === 'changed' ? 'idle' : status,
@@ -95,15 +111,60 @@ async function inspectLibrary(requireVersion = false) {
 // replacement must not authorize an old confirmation dialog in a new library.
 let displayed: Library | null | undefined
 let opening: Promise<{ caps: Capabilities; mirror: Mirror }> | undefined
+let storageUnavailable = false
+let scopeMismatch = false
+
+export function existingIdRestriction() {
+  if (displayed === null) return 'unscoped'
+  if (storageUnavailable) return 'storage'
+  if (scopeMismatch || libraryChanged) return 'changed'
+  return null
+}
+
+// A previously scoped view can resume on the same store. A window which
+// displayed unscoped IDs stays read-only until the user reopens it.
+async function accessMirror() {
+  const mirror = await getMirror().catch(error => {
+    if (!storageUnavailable) {
+      storageUnavailable = true
+      emit({})
+    }
+    throw error
+  })
+  const mismatch = mirror.changed || (!!displayed && !sameLibrary(displayed, mirror.library))
+  if (storageUnavailable || scopeMismatch !== mismatch) {
+    storageUnavailable = false
+    scopeMismatch = mismatch
+    emit({})
+  }
+  return mirror
+}
+
+export async function saveConnection(edge: ConnectionResponse, library: Library) {
+  let verified = false
+  try {
+    const result = await cacheConnection(edge, library)
+    if (result === 'changed') {
+      scopeMismatch = true
+      emit({})
+      throw new Error('知识库已变更，请核对同步详情')
+    }
+    verified = result === 'committed' && !!displayed && sameLibrary(displayed, library) && !existingIdRestriction()
+  } finally {
+    // The server already accepted this operation. An uncertain cache update
+    // must invalidate every view, including a new tab in the same window.
+    broadcast(true, verified)
+  }
+}
 
 export async function readScope() {
   let initial: Capabilities | undefined
-  let mirror = await getMirror().catch(() => null)
+  let mirror = await accessMirror().catch(() => null)
   if (mirror?.changed || (!mirror && libraryChanged)) throw new Error('知识库已变更，请核对同步详情')
   if (mirror && !mirror.library) {
     // Coalesce simultaneous first reads. The graph can reuse this handshake
     // as the opening revision for its two scoped page streams.
-    opening ??= inspectLibrary().then(async caps => ({ caps, mirror: await getMirror() }))
+    opening ??= inspectLibrary().then(async caps => ({ caps, mirror: await accessMirror() }))
       .finally(() => { opening = undefined })
     const result = await opening
     mirror = result.mirror
@@ -111,7 +172,10 @@ export async function readScope() {
     if (!mirror.library || mirror.changed) throw new Error('请先核对知识库')
   }
   const library = mirror?.library ?? displayed ?? snapshot.library
-  if (displayed === undefined) displayed = library
+  if (displayed === undefined) {
+    displayed = library
+    if (displayed === null) emit({})
+  }
   if (displayed && !sameLibrary(displayed, library)) throw new Error('知识库已变更，请重新打开页面')
   return { mirror, library, initial, versioned: versionedCatalogue }
 }
@@ -121,7 +185,7 @@ export function withLibrary<T>(fn: (library: Library, supportsDeleteReceipt: boo
     if (!navigator.onLine) throw new Error('此操作需要联网确认')
     // A mutation of an existing ID cannot be the first identity observation.
     // null denotes an unscoped, read-only window opened without durable storage.
-    const before = options?.requireVersion ? await getMirror() : undefined
+    const before = options?.requireVersion ? await accessMirror() : undefined
     if (before && (!before.library || displayed === null ||
         (displayed && !sameLibrary(before.library, displayed)))) throw new Error('请重新打开页面核对知识库')
     const caps = await inspectLibrary(options?.requireVersion)

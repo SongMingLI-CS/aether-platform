@@ -8,7 +8,7 @@ function preview(atom: AtomResponse) {
   return <p className="connection-preview"><strong>#{atom.id}</strong> {text.slice(0, 100).join('')}{text.length > 100 ? '…' : ''}</p>
 }
 
-export function useConnectionSelection(onResult: (message: string, saved: boolean) => void) {
+export function useConnectionSelection(readOnly: boolean, onResult: (message: string) => void) {
   const { t } = useSettings()
   const [source, setSource] = useState<AtomResponse | null>(null)
   const [target, setTarget] = useState<AtomResponse | null>(null)
@@ -20,6 +20,8 @@ export function useConnectionSelection(onResult: (message: string, saved: boolea
     setSource(null)
     setTarget(null)
   }, [])
+
+  useEffect(() => { if (readOnly) reset() }, [readOnly, reset])
 
   useLayoutEffect(() => {
     if (!target) return
@@ -38,28 +40,28 @@ export function useConnectionSelection(onResult: (message: string, saved: boolea
   }, [source, target, reset])
 
   function pick(atom: AtomResponse) {
-    if (sending.current || target || atom.id <= 0 || atom.id === source?.id) return
+    if (readOnly || sending.current || target || atom.id <= 0 || atom.id === source?.id) return
     if (source) setTarget(atom)
     else setSource(atom)
   }
 
   async function submit(from: number, to: number) {
-    if (sending.current || from <= 0 || to <= 0 || from === to) return
+    if (readOnly || sending.current || from <= 0 || to <= 0 || from === to) return
     sending.current = true
     setBusy(true)
     reset()
     try {
       await connectAtoms(from, to)
-      onResult(t('connections.created'), true)
+      onResult(t('connections.created'))
     } catch {
-      onResult(t('connections.unverified'), false)
+      onResult(t('connections.unverified'))
     } finally {
       sending.current = false
       setBusy(false)
     }
   }
 
-  const prompt = source && (
+  const prompt = !readOnly && source && (
     <div className="card connection-pick">
       <span role="status">{t('connections.source', { id: source.id })}</span>
       <button type="button" className="btn" onClick={reset}>{t('common.cancel')}</button>

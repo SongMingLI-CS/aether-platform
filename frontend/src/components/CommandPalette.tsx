@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode, KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { searchAtoms } from '../api'
+import { isConnectionUpdate } from '../sync'
 import type { AtomResponse } from '../types'
 import { useSettings } from '../settings'
 import { isMacPlatform } from '../platform'
@@ -46,7 +47,11 @@ export default function CommandPalette({
   const [searching, setSearching] = useState(false)
   const [mirrorVersion, setMirrorVersion] = useState(0)
   useEffect(() => {
-    const invalidate = () => { setAtoms([]); setMirrorVersion(version => version + 1) }
+    const invalidate = (event: Event) => {
+      if (isConnectionUpdate(event)) return
+      setAtoms([])
+      setMirrorVersion(version => version + 1)
+    }
     window.addEventListener('aether:mirror-updated', invalidate)
     return () => window.removeEventListener('aether:mirror-updated', invalidate)
   }, [])

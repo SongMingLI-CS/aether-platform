@@ -9,7 +9,8 @@ const labels: Record<LocalMutation['state'], TranslationKey> = {
   rejected: 'sync.rejected', legacy: 'sync.legacy',
 }
 
-export default function SyncStatus() {
+export default function SyncStatus({ notice }: { notice: string | null }) {
+  const readOnly = notice !== null
   const { t } = useSettings()
   const [snap, setSnap] = useState<SyncSnapshot>({
     status: 'idle', pending: 0, lastSyncAt: null, items: [], deletions: [], library: null,
@@ -22,7 +23,7 @@ export default function SyncStatus() {
   const reviewing = useRef(false)
   const [busy, setBusy] = useState(false)
   async function review(row: PendingDelete, retry: boolean) {
-    if (reviewing.current) return
+    if (readOnly || reviewing.current) return
     reviewing.current = true
     setBusy(true)
     setConfirmKey(null)
@@ -81,7 +82,7 @@ export default function SyncStatus() {
           ? t('sync.last', { time: new Date(snap.lastSyncAt).toLocaleString() }) : t('sync.never')}</p>
         {snap.library && <p className="setting-desc mono">{snap.library.libraryId} · {snap.library.epoch}</p>}
         <p className="setting-desc">{t('sync.onlineOnly')}</p>
-        {snap.status === 'changed' && <p className="error">{t('sync.return')}</p>}
+        {notice && <p className="error" role="status">{notice}</p>}
         {throttled && snap.status !== 'changed' && <p role="status" className="setting-desc">
           {t('sync.throttled', { time: new Date(retryAt).toLocaleString() })}
         </p>}
@@ -97,12 +98,12 @@ export default function SyncStatus() {
             <div className="form-actions">
               {confirmKey === row.operationId ? <>
                 <button className="btn" onClick={() => setConfirmKey(null)}>{t('common.cancel')}</button>
-                <button className="btn danger" disabled={busy || snap.status === 'syncing'}
+                <button className="btn danger" disabled={readOnly || busy || snap.status === 'syncing'}
                   onClick={() => void review(row, true)}>{t('atoms.deleteConfirm')}</button>
               </> : <>
-                <button className="btn" disabled={busy || snap.status === 'syncing'}
+                <button className="btn" disabled={readOnly || busy || snap.status === 'syncing'}
                   onClick={() => void review(row, false)}>{t('sync.dismissDelete')}</button>
-                <button className="btn danger" disabled={busy || snap.status === 'syncing'}
+                <button className="btn danger" disabled={readOnly || busy || snap.status === 'syncing'}
                   onClick={() => setConfirmKey(row.operationId)}>{t('sync.retryDelete')}</button>
               </>}
             </div>

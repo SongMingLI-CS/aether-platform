@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { flushSync } from 'react-dom'
 import './App.css'
 import AtomsView from './components/AtomsView'
@@ -13,7 +13,7 @@ import WindowControls from './components/WindowControls'
 import { GearIcon, MoonIcon, SparklesIcon, SunIcon } from './components/Icons'
 import { useSettings } from './settings'
 import { isMacPlatform } from './platform'
-import { startSync, subscribe } from './sync'
+import { existingIdRestriction, startSync, subscribe } from './sync'
 import { ApiError } from './transport'
 import { pingBackend } from './api'
 
@@ -29,7 +29,19 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
-  const { resolvedTheme, toggleTheme, t } = useSettings()
+  const { resolvedTheme, toggleTheme, settings, t } = useSettings()
+  const restriction = useSyncExternalStore(subscribe, existingIdRestriction)
+  const readOnly = restriction !== null
+  const notice = restriction === 'changed' ? t('sync.return') : restriction && {
+    unscoped: {
+      zh: '当前窗口无法核对知识库，已有笔记和连接只读。请启用本地存储后重新打开页面。',
+      en: 'Existing notes and connections are read-only. Enable local storage and reopen this page to verify the library.',
+    },
+    storage: {
+      zh: '本地存储暂不可用，已有笔记和连接只读。请恢复存储后刷新。',
+      en: 'Existing notes and connections are read-only. Restore local storage and refresh this page.',
+    },
+  }[restriction][settings.language]
   const isMac = isMacPlatform()
   const isDesktop = typeof window !== 'undefined' && !!window.aether
   const shortcutSettings = isMac ? '⌘,' : 'Ctrl+,'
@@ -195,7 +207,7 @@ export default function App() {
               />
               <span>{statusText}</span>
             </div>
-            <SyncStatus />
+            <SyncStatus notice={notice} />
             <button
               className="icon-btn"
               onClick={toggleTheme}
@@ -245,7 +257,10 @@ export default function App() {
           </button>
         </nav>
 
-        {tab === 'atoms' ? <AtomsView composer={composer} selectedId={selectedId} onBack={() => setSelectedId(undefined)} /> : tab === 'connections' ? <ConnectionsView /> : <GraphView />}
+        {notice && <p className="error existing-id-notice" role="status">{notice}</p>}
+        {tab === 'atoms'
+          ? <AtomsView readOnly={readOnly} composer={composer} selectedId={selectedId} onBack={() => setSelectedId(undefined)} />
+          : tab === 'connections' ? <ConnectionsView readOnly={readOnly} /> : <GraphView readOnly={readOnly} />}
       </main>
 
       {settingsOpen && <SettingsPanel onClose={() => setSettingsOpen(false)} />}

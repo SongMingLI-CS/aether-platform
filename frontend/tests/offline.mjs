@@ -232,6 +232,136 @@ async function tornGraph({ api, net, win }, change) {
 }
 
 const cases = {
+  async readOnlyScopeSurvivesStorageRecovery({ api, win, net, sync, reopen }) {
+    scopedRows(net)
+    const open = win.indexedDB.open
+    win.indexedDB.open = () => { throw new win.DOMException('denied', 'SecurityError') }
+    const visible = await api.listAtoms({ page: 0, size: 10 })
+    check(visible.content.length === 2 && sync.existingIdRestriction?.() === 'unscoped', 'unscoped window not marked')
+    win.indexedDB.open = open
+    await sync.pull()
+    check(sync.existingIdRestriction() === 'unscoped', 'a later pull authorized unscoped IDs')
+    const blocked = await Promise.allSettled([api.deleteAtom(7, 0), api.connectAtoms(7, 8), api.updateConnectionStatus(5, 'IGNORED')])
+    check(blocked.every(r => r.status === 'rejected') && !net.otherWrites, 'unscoped mutation reached backend')
+    const fresh = await reopen()
+    await fresh.api.listConnections({ page: 0, size: 10 })
+    check(!fresh.sync.existingIdRestriction(), 'a new verified window inherited an obsolete lock')
+  },
+  async readOnlyScopedInterruption({ api, win, net, sync }) {
+    scopedRows(net)
+    await sync.pull()
+    await api.listConnections({ page: 0, size: 10 })
+    const transaction = win.IDBDatabase.prototype.transaction
+    win.IDBDatabase.prototype.transaction = () => { throw new win.DOMException('denied', 'SecurityError') }
+    const visible = await api.listConnections({ page: 0, size: 10 })
+    check(visible.content.length === 1 && sync.existingIdRestriction?.() === 'storage', 'unavailable storage not reported')
+    const blocked = await Promise.allSettled([api.deleteAtom(7, 0), api.connectAtoms(7, 8), api.updateConnectionStatus(5, 'IGNORED')])
+    check(blocked.every(r => r.status === 'rejected') && !net.otherWrites, 'mutation despite unavailable storage')
+    win.IDBDatabase.prototype.transaction = transaction
+    await api.listConnections({ page: 0, size: 10 })
+    check(!sync.existingIdRestriction(), 'a scoped view remained locked after verified recovery')
+  },
+  async committedConnectionSignal({ api, sync, net, win, db, reopen }) {
+    scopedRows(net)
+    await sync.pull()
+    await api.listConnections({ page: 0, size: 10 })
+    const other = await reopen()
+    other.sync.startSync()
+    await other.sync.pull()
+    await tick()
+    const peer = []
+    other.win.addEventListener('aether:mirror-updated', event => peer.push(event.detail ?? null))
+    const broadcasts = []
+    const post = win.BroadcastChannel.prototype.postMessage
+    win.BroadcastChannel.prototype.postMessage = function (body) {
+      broadcasts.push(body)
+      return post.call(this, body)
+    }
+    const send = win.fetch
+    win.fetch = (url, init) => init?.method === 'PATCH'
+      ? response({ ...net.edges[0], status: 'CONFIRMED' }) : send(url, init)
+    const notices = []
+    let saved
+    win.addEventListener('aether:mirror-updated', event => {
+      saved = event
+      notices.push([event.detail, sync.isConnectionUpdate?.(event), db.getAllConnections()])
+    })
+    await api.updateConnectionStatus(5, 'CONFIRMED')
+    await eventually(() => peer.length > 0, 'peer was not notified')
+    check(notices.length === 1 && notices[0][0] === 'connections' && notices[0][1] &&
+      (await notices[0][2])[0]?.status === 'CONFIRMED', 'missing same-window committed connection change')
+    check(JSON.stringify(broadcasts) === '["refresh"]' && peer.every(value => value === null), 'peer signal disclosed business data')
+    check(!sync.isConnectionUpdate(saved), 'old event could be replayed as a trusted partial refresh')
+    win.dispatchEvent(saved)
+    win.dispatchEvent(new win.CustomEvent('aether:mirror-updated', { detail: 'connections' }))
+    check(notices.slice(1).every(entry => !entry[1]), 'ordinary mirror notification bypassed invalidation')
+  },
+  async connectionUpdateAvoidsFullCacheScan({ api, sync, net, win }) {
+    scopedRows(net)
+    await sync.pull()
+    await api.listConnections({ page: 0, size: 10 })
+    const send = win.fetch
+    win.fetch = (url, init) => init?.method === 'PATCH' ? response({ ...net.edges[0], status: 'CONFIRMED' }) : send(url, init)
+    const all = win.IDBObjectStore.prototype.getAll
+    let scans = 0
+    win.IDBObjectStore.prototype.getAll = function (...args) {
+      if (this.name === 'connections') scans++
+      return all.apply(this, args)
+    }
+    const signals = []
+    win.addEventListener('aether:mirror-updated', event => signals.push(event.detail))
+    await api.updateConnectionStatus(5, 'CONFIRMED')
+    check(!scans && signals.length === 1 && signals[0] === 'connections', 'connection write scanned every edge or lacked commit evidence')
+  },
+  async skippedConnectionCacheRequiresFullRefresh({ api, sync, net, win, db }) {
+    scopedRows(net)
+    await sync.pull()
+    await api.listConnections({ page: 0, size: 10 })
+    const send = win.fetch
+    win.fetch = async (url, init) => {
+      if (init?.method !== 'PATCH') return send(url, init)
+      await db.invalidateAtom(7, (await db.getMirror()).library)
+      return response({ ...net.edges[0], status: 'CONFIRMED' })
+    }
+    const notices = []
+    win.addEventListener('aether:mirror-updated', event => notices.push(event.detail))
+    await api.updateConnectionStatus(5, 'CONFIRMED')
+    check(notices.length === 1 && !notices[0] && !(await db.getAllConnections()).length, 'missing endpoint received a partial refresh')
+  },
+  async abortedConnectionCacheRequiresFullRefresh({ api, sync, net, win, db }) {
+    scopedRows(net)
+    await sync.pull()
+    await api.listConnections({ page: 0, size: 10 })
+    const send = win.fetch
+    win.fetch = (url, init) => init?.method === 'PATCH' ? response({ ...net.edges[0], status: 'CONFIRMED' }) : send(url, init)
+    const put = win.IDBObjectStore.prototype.put
+    win.IDBObjectStore.prototype.put = function (...args) {
+      const request = put.apply(this, args)
+      if (this.name === 'connections') this.transaction.abort()
+      return request
+    }
+    const notices = []
+    win.addEventListener('aether:mirror-updated', event => notices.push(event.detail))
+    const [outcome] = await Promise.allSettled([api.updateConnectionStatus(5, 'CONFIRMED')])
+    check(outcome.status === 'rejected' && notices.length === 1 && !notices[0] &&
+      (await db.getAllConnections())[0].status === 'PENDING', 'aborted cache write reported as a verified change')
+  },
+  async changedConnectionScopeRequiresFullRefresh({ api, sync, net, win, db }) {
+    scopedRows(net)
+    await sync.pull()
+    await api.listConnections({ page: 0, size: 10 })
+    const send = win.fetch
+    win.fetch = async (url, init) => {
+      if (init?.method !== 'PATCH') return send(url, init)
+      await db.observeLibrary({ libraryId, epoch: '2' })
+      return response({ ...net.edges[0], status: 'CONFIRMED' })
+    }
+    const notices = []
+    win.addEventListener('aether:mirror-updated', event => notices.push(event.detail))
+    const [outcome] = await Promise.allSettled([api.updateConnectionStatus(5, 'CONFIRMED')])
+    check(outcome.status === 'rejected' && notices.length === 1 && !notices[0] &&
+      (await db.getMirror()).changed, 'new epoch was incorrectly treated as a connection-only update')
+  },
   async pagingSameTotal({ api, net, win }) {
     graphRows(net)
     const info = versioned(net, win)

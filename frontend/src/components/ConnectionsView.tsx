@@ -28,7 +28,7 @@ const STATUS_CLASS: Record<ConnectionStatus, string> = {
   IGNORED: 'ignored',
 }
 
-export default function ConnectionsView() {
+export default function ConnectionsView({ readOnly }: { readOnly: boolean }) {
   const { t } = useSettings()
   const [status, setStatus] = useState<ConnectionStatus | ''>('')
   const [page, setPage] = useState(0)
@@ -78,7 +78,7 @@ export default function ConnectionsView() {
 
   async function handleStatus(id: number, next: ConnectionStatus) {
     const prev = connections.find(c => c.id === id)
-    if (sending.current || !prev || prev.status === next) return
+    if (readOnly || sending.current || !prev || prev.status === next) return
     sending.current = true
     setSaving(true)
     setSaveFailed(false)
@@ -88,10 +88,10 @@ export default function ConnectionsView() {
       await updateConnectionStatus(id, next)
     } catch {
       setSaveFailed(true)
+      setReloadKey(k => k + 1)
     } finally {
       sending.current = false
       setSaving(false)
-      setReloadKey(k => k + 1)
     }
   }
 
@@ -151,11 +151,11 @@ export default function ConnectionsView() {
               </div>
               {c.status === 'PENDING' && (
                 <div className="conn-actions">
-                  <button className="btn primary" disabled={saving} onClick={() => void handleStatus(c.id, 'CONFIRMED')}>
+                  <button className="btn primary" disabled={readOnly || saving} onClick={() => void handleStatus(c.id, 'CONFIRMED')}>
                     <CheckIcon size={16} />
                     {t('connections.confirm')}
                   </button>
-                  <button className="btn" disabled={saving} onClick={() => void handleStatus(c.id, 'IGNORED')}>
+                  <button className="btn" disabled={readOnly || saving} onClick={() => void handleStatus(c.id, 'IGNORED')}>
                     <XIcon size={16} />
                     {t('connections.ignore')}
                   </button>

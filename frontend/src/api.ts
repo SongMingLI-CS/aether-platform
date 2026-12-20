@@ -1,13 +1,13 @@
 import type { AtomResponse, ConnectionResponse, ConnectionStatus, PageResult } from './types'
 import {
-  cacheConnection, getAllAtoms, getAllConnections, getMirror, invalidateAtom, atomSnapshot,
+  getAllAtoms, getAllConnections, getMirror, invalidateAtom, atomSnapshot,
   graphSnapshot, queueAtom, safeConnection, sameLibrary, type Draft, type Mirror,
 } from './localdb'
 import {
   ApiError, VersionCheckUnavailable, capabilities, fetchMirror, readCapabilities, connectAtomsRaw, currentAtom, isOfflineError, listAtomsRaw, listConnectionsRaw, requireServerId, searchAtomsRaw,
   updateConnectionStatusRaw, type AtomQuery, type ConnectionQuery,
 } from './transport'
-import { deleteOnline, notifyMirror, notifyQueued, readScope, withLibrary } from './sync'
+import { deleteOnline, notifyMirror, notifyQueued, readScope, saveConnection, withLibrary } from './sync'
 
 export { pingBackend } from './transport'
 export type { AtomQuery, ConnectionQuery } from './transport'
@@ -233,8 +233,7 @@ export async function updateConnectionStatus(id: number, status: ConnectionStatu
   return withLibrary(async library => {
     const edge = checkedEdge(await updateConnectionStatusRaw(id, status, library), status)
     if (edge.id !== id) throw new Error('Unexpected connection id')
-    await cacheConnection(edge, library)
-    notifyMirror()
+    await saveConnection(edge, library)
     return edge
   }, { requireVersion: true })
 }
@@ -248,8 +247,7 @@ export async function connectAtoms(sourceAtomId: number, targetAtomId: number) {
     const matches = (edge.sourceAtomId === sourceAtomId && edge.targetAtomId === targetAtomId) ||
       (edge.sourceAtomId === targetAtomId && edge.targetAtomId === sourceAtomId)
     if (!matches || edge.origin !== 'MANUAL') throw new Error('Unexpected connection pair or origin')
-    await cacheConnection(edge, library)
-    notifyMirror()
+    await saveConnection(edge, library)
     return edge
   }, { requireVersion: true })
 }
