@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   backend:
@@ -42,3 +46,9 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: npm ci && npm run build
+
+      - name: Check desktop transport and offline recovery
+        working-directory: frontend
+        run: |
+          node --test tests/desktop.test.cjs
+          node tests/run-offline.cjs
