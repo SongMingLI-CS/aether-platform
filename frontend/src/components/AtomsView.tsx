@@ -1,14 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useConnectionSelection } from './useConnectionSelection'
+import CatalogueRefresh from './CatalogueRefresh'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { DragEvent as ReactDragEvent, FormEvent, MouseEvent } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { connectAtoms, createAtom, deleteAtom, listAtomConnections, listAtoms } from '../api'
+import type { AtomComposer } from './useAtomComposer'
+import { deleteAtom, listAtomConnections, listAtoms, selectedAtom } from '../api'
+import { ApiError, VersionCheckUnavailable } from '../transport'
 import type { AtomResponse, ConnectionResponse, ContentType } from '../types'
 import {
   AlertIcon,
   ChevronDownIcon,
   ChevronUpIcon,
+  LinkIcon,
   PlusIcon,
-  RefreshIcon,
   SearchIcon,
   TrashIcon,
   XIcon,
@@ -21,10 +25,13 @@ const PAGE_SIZE = 50
 
 interface Snackbar {
   message: string
-  action?: { label: string; run: () => void }
 }
 
-export default function AtomsView() {
+export default function AtomsView({ composer, selectedId, onBack }: {
+  composer: AtomComposer
+  selectedId?: number
+  onBack: () => void
+}) {
   const { t } = useSettings()
   const [keyword, setKeyword] = useState('')
   const [debouncedKeyword, setDebouncedKeyword] = useState('')
@@ -33,14 +40,26 @@ export default function AtomsView() {
   const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
+  const [pageFailed, setPageFailed] = useState(false)
+  const pageInFlight = useRef<number | null>(null)
   const [hasMore, setHasMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
 
-  const [newText, setNewText] = useState('')
-  const [newType, setNewType] = useState<ContentType>('TEXT')
+  const { text: newText, type: newType, isSaving, failedDrafts, saveFailed } = composer
   const composerRef = useRef<HTMLTextAreaElement>(null)
-  const searchRef = useRef<HTMLInputElement>(null)
+  const [confirmDelete, setConfirmDelete] = useState<AtomResponse | null>(null)
+  const deleteDialog = useRef<HTMLDialogElement>(null)
+  const deleting = useRef(false)
+  const [deleteBusy, setDeleteBusy] = useState(false)
+  useLayoutEffect(() => {
+    if (!confirmDelete) return
+    const dialog = deleteDialog.current
+    dialog?.showModal()
+    return () => dialog?.close()
+  }, [confirmDelete])
+
+  const queryVersion = useRef(0)
 
   const [expandedId, setExpandedId] = useState<number | null>(null)
   const [connections, setConnections] = useState<ConnectionResponse[]>([])
@@ -50,16 +69,32 @@ export default function AtomsView() {
   const [dropTargetId, setDropTargetId] = useState<number | null>(null)
 
   const [snack, setSnack] = useState<Snackbar | null>(null)
+  const [edgeRevision, setEdgeRevision] = useState(0)
+  const linking = useConnectionSelection((message, saved) => {
+    showSnack({ message })
+    if (saved) setEdgeRevision(n => n + 1)
+  })
+  const resetLink = linking.reset
   const snackTimer = useRef<number | null>(null)
 
   const parentRef = useRef<HTMLDivElement>(null)
+  const resetScroll = useRef(false)
   const rowVirtualizer = useVirtualizer({
     count: atoms.length,
     getScrollElement: () => parentRef.current,
     estimateSize: () => 96,
-    measureElement: (el) => el.getBoundingClientRect().height,
+    measureElement: (el: Element) => el.getBoundingClientRect().height,
     overscan: 6,
   })
+
+  // A virtualizer can restore the previous offset when the list remounts.
+  // Reset only when replacing the result set, never while appending a page.
+  useLayoutEffect(() => {
+    if (!loading && resetScroll.current && parentRef.current) {
+      resetScroll.current = false
+      rowVirtualizer.scrollToOffset(0)
+    }
+  }, [atoms, loading, rowVirtualizer])
 
   // Debounce the search box so typing doesn't fire a request per keystroke.
   useEffect(() => {
@@ -67,67 +102,115 @@ export default function AtomsView() {
     return () => window.clearTimeout(id)
   }, [keyword])
 
+  useEffect(() => {
+    const reload = () => {
+      queryVersion.current++
+      setAtoms([])
+      setTotal(0)
+      setLoading(true)
+      setExpandedId(null)
+      setReloadKey(key => key + 1)
+    }
+    window.addEventListener('aether:mirror-updated', reload)
+    return () => window.removeEventListener('aether:mirror-updated', reload)
+  }, [])
+
   const load = useCallback(() => {
+    const version = ++queryVersion.current
+    resetScroll.current = true
+    pageInFlight.current = null
+    setPageFailed(false)
+    setLoadingMore(false)
     setLoading(true)
     setError(null)
+    setHasMore(false)
+    setExpandedId(null)
+    setAtoms([])
+    setTotal(0)
+    if (selectedId !== undefined) {
+      void selectedAtom(selectedId)
+        .then(atom => {
+          if (version !== queryVersion.current) return
+          setAtoms([atom])
+          setExpandedId(atom.id)
+          setTotal(1)
+        })
+        .catch(() => { if (version === queryVersion.current) setError(t('atoms.unavailable')) })
+        .finally(() => { if (version === queryVersion.current) setLoading(false) })
+      return
+    }
     listAtoms({ page: 0, size: PAGE_SIZE, keyword: debouncedKeyword, contentType })
       .then((data) => {
+        if (version !== queryVersion.current) return
         setAtoms(data.content)
         setTotal(data.totalElements)
         setHasMore(data.content.length < data.totalElements)
       })
-      .catch((e: Error) => setError(e.message))
-      .finally(() => setLoading(false))
-  }, [debouncedKeyword, contentType, reloadKey])
+      .catch((e: Error) => { if (version === queryVersion.current) setError(e.message) })
+      .finally(() => { if (version === queryVersion.current) setLoading(false) })
+  }, [debouncedKeyword, contentType, reloadKey, selectedId, t])
 
   useEffect(() => {
+    resetLink()
+    setConfirmDelete(null)
+    setDragId(null)
+    setDropTargetId(null)
     load()
-  }, [load])
+  }, [load, resetLink])
 
   const loadMore = useCallback(() => {
-    if (loading || loadingMore || !hasMore) return
+    if (selectedId !== undefined || loading || loadingMore || !hasMore) return
+    const version = queryVersion.current
+    // A resize and a scroll can both ask for the same page before React renders.
+    if (pageInFlight.current !== null) return
+    pageInFlight.current = version
+    setPageFailed(false)
     setLoadingMore(true)
     const nextPage = Math.floor(atoms.length / PAGE_SIZE)
     listAtoms({ page: nextPage, size: PAGE_SIZE, keyword: debouncedKeyword, contentType })
       .then((data) => {
+        if (version !== queryVersion.current) return
         const seen = new Set(atoms.map((a) => a.id))
-        const merged = atoms.concat(data.content.filter((a) => !seen.has(a.id)))
+        if (data.totalElements !== total || data.content.some(atom => seen.has(atom.id)) || !data.content.length) {
+          queryVersion.current++
+          setReloadKey(key => key + 1)
+          showSnack({ message: t('atoms.listChanged') })
+          return
+        }
+        const merged = atoms.concat(data.content)
         setAtoms(merged)
         setHasMore(merged.length < data.totalElements)
         setTotal(data.totalElements)
       })
-      .catch((e: Error) => setError(e.message))
-      .finally(() => setLoadingMore(false))
-  }, [loading, loadingMore, hasMore, atoms, debouncedKeyword, contentType])
+      .catch(() => { if (version === queryVersion.current) setPageFailed(true) })
+      .finally(() => {
+        if (pageInFlight.current === version) pageInFlight.current = null
+        if (version === queryVersion.current) setLoadingMore(false)
+      })
+  }, [loading, loadingMore, hasMore, atoms, debouncedKeyword, contentType, selectedId, total, t])
 
-  // Infinite scroll: load the next page when the user nears the bottom.
+  // A single fast jump can reach the end before the virtualizer has measured
+  // the new rows. Check both the rendered range and the physical scroll offset.
+  // After an error only an explicit user action may fetch this page again.
+  const virtualRows = rowVirtualizer.getVirtualItems()
+  const lastRendered = virtualRows.at(-1)?.index ?? -1
   useEffect(() => {
     const el = parentRef.current
-    if (!el) return
-    const onScroll = () => {
-      const items = rowVirtualizer.getVirtualItems()
-      if (items.length && items[items.length - 1].index >= atoms.length - 6) {
+    if (!el || pageFailed || !hasMore || loading || loadingMore) return
+    const checkEnd = () => {
+      if (lastRendered >= atoms.length - 6 || el.scrollHeight - el.clientHeight - el.scrollTop <= 96) {
         loadMore()
       }
     }
-    el.addEventListener('scroll', onScroll, { passive: true })
-    return () => el.removeEventListener('scroll', onScroll)
-  }, [rowVirtualizer, atoms.length, loadMore])
+    checkEnd()
+    el.addEventListener('scroll', checkEnd, { passive: true })
+    return () => el.removeEventListener('scroll', checkEnd)
+  }, [atoms.length, hasMore, lastRendered, loadMore, loading, loadingMore, pageFailed])
 
-  // Cross-component commands (command palette → focus composer / search).
   useEffect(() => {
     const onFocusComposer = () => composerRef.current?.focus()
-    const onSearch = (e: Event) => {
-      const detail = (e as CustomEvent).detail as { keyword?: string }
-      if (detail?.keyword) setKeyword(detail.keyword)
-      searchRef.current?.focus()
-    }
     window.addEventListener('aether:focus-composer', onFocusComposer)
-    window.addEventListener('aether:search', onSearch)
-    return () => {
-      window.removeEventListener('aether:focus-composer', onFocusComposer)
-      window.removeEventListener('aether:search', onSearch)
-    }
+    return () => window.removeEventListener('aether:focus-composer', onFocusComposer)
   }, [])
 
   useEffect(() => {
@@ -135,12 +218,15 @@ export default function AtomsView() {
       setConnections([])
       return
     }
+    let active = true
     setConnLoading(true)
+    setConnections([])
     listAtomConnections(expandedId, { page: 0, size: 10 })
-      .then((data) => setConnections(data.content))
-      .catch(() => setConnections([]))
-      .finally(() => setConnLoading(false))
-  }, [expandedId])
+      .then((data) => { if (active) setConnections(data.content) })
+      .catch(() => { if (active) setConnections([]) })
+      .finally(() => { if (active) setConnLoading(false) })
+    return () => { active = false }
+  }, [expandedId, edgeRevision])
 
   useEffect(() => {
     return () => {
@@ -154,54 +240,38 @@ export default function AtomsView() {
     snackTimer.current = window.setTimeout(() => setSnack(null), 5000)
   }
 
-  // Optimistic create: prepend a temp row, reconcile from the server on success.
-  function handleCreate(e: FormEvent) {
+  async function handleCreate(e: FormEvent) {
     e.preventDefault()
-    const text = newText.trim()
-    if (!text) return
-    const tempId = -Date.now()
-    const temp: AtomResponse = {
-      id: tempId,
-      contentText: text,
-      contentType: newType,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      version: 0,
-    }
-    setNewText('')
-    setAtoms((prev) => [temp, ...prev])
-    setTotal((v) => v + 1)
-    createAtom({ contentText: text, contentType: newType })
-      .then(() => setReloadKey((k) => k + 1))
-      .catch((err: Error) => {
-        setAtoms((prev) => prev.filter((a) => a.id !== tempId))
-        setTotal((v) => Math.max(0, v - 1))
-        setError(err.message)
-      })
+    const editor = composerRef.current
+    if (!await composer.save() || !editor?.isConnected) return
+    if (selectedId !== undefined) onBack()
+    setReloadKey(k => k + 1)
+    showSnack({ message: t('atoms.savedLocal') })
   }
 
-  // Optimistic delete: remove immediately, offer undo.
-  function handleDelete(atom: AtomResponse) {
-    setAtoms((prev) => prev.filter((a) => a.id !== atom.id))
-    setTotal((v) => Math.max(0, v - 1))
-    deleteAtom(atom.id)
-      .then(() => {
-        showSnack({
-          message: t('snackbar.deleted'),
-          action: {
-            label: t('snackbar.undo'),
-            run: () => {
-              createAtom({ contentText: atom.contentText, contentType: atom.contentType })
-                .then(() => setReloadKey((k) => k + 1))
-                .catch((err: Error) => setError(err.message))
-            },
-          },
-        })
-      })
-      .catch((err: Error) => {
-        setReloadKey((k) => k + 1)
-        setError(err.message)
-      })
+  async function handleDelete(atom: AtomResponse) {
+    if (deleting.current) return
+    deleting.current = true
+    setDeleteBusy(true)
+    setConfirmDelete(null)
+    try {
+      await deleteAtom(atom.id, atom.version)
+      if (atom.id === selectedId) onBack()
+      setExpandedId(null)
+      setReloadKey(k => k + 1)
+      showSnack({ message: t('snackbar.deleted') })
+    } catch (error) {
+      if (error instanceof ApiError && (error.code === 41200 || error.code === 40900)) {
+        showSnack({ message: t('atoms.deleteConflict') })
+      } else if (error instanceof VersionCheckUnavailable || (error instanceof ApiError && error.code === 42800)) {
+        showSnack({ message: t('atoms.versionRequired') })
+      } else {
+        showSnack({ message: t('atoms.deleteUnconfirmed') })
+      }
+    } finally {
+      deleting.current = false
+      setDeleteBusy(false)
+    }
   }
 
   function toggleExpand(id: number) {
@@ -230,13 +300,10 @@ export default function AtomsView() {
 
   function handleDrop(e: ReactDragEvent<HTMLDivElement>, target: AtomResponse) {
     e.preventDefault()
-    const sourceId = dragId ?? Number(e.dataTransfer.getData('text/plain') || 0)
+    const sourceId = dragId
     setDragId(null)
     setDropTargetId(null)
-    if (!sourceId || sourceId === target.id) return
-    connectAtoms(sourceId, target.id)
-      .then(() => showSnack({ message: t('connections.created') }))
-      .catch((err: Error) => showSnack({ message: err.message || t('connections.createFailed') }))
+    if (sourceId && atoms.some(atom => atom.id === sourceId)) void linking.submit(sourceId, target.id)
   }
 
   return (
@@ -250,48 +317,87 @@ export default function AtomsView() {
           ref={composerRef}
           placeholder={t('atoms.composer.placeholder')}
           value={newText}
-          onChange={(e) => setNewText(e.target.value)}
+          aria-label={t('atoms.composer.title')}
+          aria-invalid={newText.length > 10000}
+          onChange={(e) => composer.editText(e.target.value)}
         />
         <div className="form-actions">
-          <select value={newType} onChange={(e) => setNewType(e.target.value as ContentType)}>
+          <span className="composer-tip" role={newText.length > 10000 ? 'alert' : undefined}>
+            {newText.length > 10000 && t('atoms.tooLong')} {newText.length} / 10000
+          </span>
+          <select value={newType} onChange={(e) => composer.editType(e.target.value as ContentType)}>
             <option value="TEXT">TEXT</option>
             <option value="MARKDOWN">MARKDOWN</option>
             <option value="IMAGE_URL">IMAGE_URL</option>
           </select>
-          <button className="btn primary" type="submit">
+          <button className="btn primary" type="submit" disabled={isSaving || !newText.trim() || newText.length > 10000}>
             <PlusIcon size={16} />
-            {t('atoms.composer.submit')}
+            {isSaving ? t('atoms.saving') : t('atoms.composer.submit')}
           </button>
         </div>
+        {saveFailed && <div role="alert" className="error">{t('atoms.saveFailed')}</div>}
+        {failedDrafts.map(draft => (
+          <div className="recovered-draft" key={draft.revision}>
+            <label>{t('atoms.earlierDraft')} · {draft.type}
+              <textarea readOnly value={draft.text} onFocus={e => e.currentTarget.select()} />
+            </label>
+            <button type="button" className="btn" onClick={() =>
+              composer.dismiss(draft)}>{t('atoms.copied')}</button>
+          </div>
+        ))}
       </form>
 
-      <div className="card toolbar">
-        <div className="search-field">
-          <SearchIcon size={16} className="search-icon" />
-          <input
-            ref={searchRef}
-            type="text"
-            placeholder={t('atoms.search.placeholder')}
-            value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
-          />
+      {snack && (
+        <div className="snackbar" role="status">
+          <span>{snack.message}</span>
+          <button className="snackbar-close" onClick={() => setSnack(null)} aria-label={t('window.close')}>
+            <XIcon size={14} />
+          </button>
         </div>
-        <select
-          value={contentType}
-          onChange={(e) => setContentType(e.target.value as ContentType | '')}
-        >
-          <option value="">{t('atoms.filter.all')}</option>
-          <option value="TEXT">TEXT</option>
-          <option value="MARKDOWN">MARKDOWN</option>
-          <option value="IMAGE_URL">IMAGE_URL</option>
-        </select>
-        <button className="btn ghost" onClick={() => setReloadKey((k) => k + 1)}>
-          <RefreshIcon size={16} />
-          {t('common.refresh')}
-        </button>
+      )}
+
+      <div className="card toolbar">
+        {selectedId !== undefined ? (
+          <button type="button" className="btn selected-atom" onClick={onBack}>
+            <XIcon size={16} /> #{selectedId} · {t('atoms.back')}
+          </button>
+        ) : <>
+          <div className="search-field">
+            <SearchIcon size={16} className="search-icon" />
+            <input
+              type="text"
+              placeholder={t('atoms.search.placeholder')}
+              value={keyword}
+              onChange={(e) => setKeyword(e.target.value)}
+            />
+          </div>
+          <select
+            value={contentType}
+            onChange={(e) => setContentType(e.target.value as ContentType | '')}
+          >
+            <option value="">{t('atoms.filter.all')}</option>
+            <option value="TEXT">TEXT</option>
+            <option value="MARKDOWN">MARKDOWN</option>
+            <option value="IMAGE_URL">IMAGE_URL</option>
+          </select>
+        </>}
+        <CatalogueRefresh reload={() => setReloadKey(k => k + 1)} />
         <span className="count">{t('common.total', { total })}</span>
       </div>
 
+      {confirmDelete && <dialog ref={deleteDialog} className="connection-dialog" aria-labelledby="delete-title"
+        onCancel={() => setConfirmDelete(null)}>
+        <h2 id="delete-title">{t('atoms.deleteTitle')}</h2>
+        <p className="connection-preview"><strong>#{confirmDelete.id} · v{confirmDelete.version}</strong> {confirmDelete.contentText}</p>
+        <p>{t('atoms.deleteEffect')}</p>
+        <div className="form-actions">
+          <button type="button" className="btn" onClick={() => setConfirmDelete(null)}>{t('common.cancel')}</button>
+          <button type="button" className="btn danger" onClick={() => void handleDelete(confirmDelete)}>
+            {t('atoms.deleteConfirm')}
+          </button>
+        </div>
+      </dialog>}
+      {linking.prompt}
       {error && (
         <div className="error" role="alert">
           <AlertIcon size={16} />
@@ -302,14 +408,14 @@ export default function AtomsView() {
       <div className="card list virtual-card">
         {loading ? (
           <SkeletonList rows={6} />
-        ) : atoms.length === 0 ? (
+        ) : error && !atoms.length ? null : atoms.length === 0 ? (
           <EmptyState>
             <span>{t('atoms.empty')}</span>
           </EmptyState>
         ) : (
           <div ref={parentRef} className="virtual-list">
             <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative', width: '100%' }}>
-              {rowVirtualizer.getVirtualItems().map((vi) => {
+              {virtualRows.map((vi: { index: number; start: number }) => {
                 const atom = atoms[vi.index]
                 return (
                   <div
@@ -326,7 +432,7 @@ export default function AtomsView() {
                   >
                     <div
                       className={`atom-item${dragId === atom.id ? ' dragging' : ''}${dropTargetId === atom.id ? ' drop-target' : ''}`}
-                      draggable
+                      draggable={atom.id > 0 && !linking.busy && !linking.sourceId}
                       onDragStart={(e) => handleDragStart(e, atom)}
                       onDragOver={(e) => handleDragOver(e, atom.id)}
                       onDragLeave={() => setDropTargetId((cur) => (cur === atom.id ? null : cur))}
@@ -338,31 +444,40 @@ export default function AtomsView() {
                         <button
                           type="button"
                           className="atom-body"
+                          disabled={atom.id < 0}
                           onClick={() => toggleExpand(atom.id)}
                           title={expandedId === atom.id ? t('atoms.collapseConnections') : t('atoms.viewConnections')}
                         >
                           <div className="atom-content">{atom.contentText}</div>
                           <div className="meta">
                             <span className="badge type">{atom.contentType}</span>
-                            <span className="meta-item mono">#{atom.id}</span>
+                            <span className="meta-item mono">{atom.id > 0 ? '#' + atom.id : t('atoms.localOnly')}</span>
                             <span className="meta-item mono">v{atom.version}</span>
                             <span className="meta-item">{new Date(atom.updatedAt).toLocaleString()}</span>
                           </div>
                         </button>
-                        <div className="atom-actions">
+                        {atom.id > 0 && <div className="atom-actions">
+                          {selectedId === undefined && <button type="button" className="btn ghost link-atom"
+                            disabled={linking.busy || linking.sourceId === atom.id}
+                            aria-pressed={linking.sourceId === atom.id}
+                            onClick={() => linking.pick(atom)}>
+                            <LinkIcon size={16} />
+                            {linking.sourceId && linking.sourceId !== atom.id ? t('connections.pick') : t('connections.start')}
+                          </button>}
                           <button className="btn ghost" onClick={() => toggleExpand(atom.id)}>
                             {expandedId === atom.id ? <ChevronUpIcon size={16} /> : <ChevronDownIcon size={16} />}
                             {expandedId === atom.id ? t('atoms.collapse') : t('atoms.connections')}
                           </button>
                           <button
                             className="btn danger square"
-                            onClick={() => handleDelete(atom)}
+                            disabled={deleteBusy || linking.busy}
+                            onClick={() => setConfirmDelete(atom)}
                             title={t('common.delete')}
                             aria-label={t('common.delete')}
                           >
                             <TrashIcon size={16} />
                           </button>
-                        </div>
+                        </div>}
                       </div>
                       {expandedId === atom.id && (
                         <div className="conn-list">
@@ -389,24 +504,16 @@ export default function AtomsView() {
                 )
               })}
             </div>
-            {loadingMore && <div className="load-more">{t('common.loading')}</div>}
+            {loadingMore && <div className="load-more" role="status">{t('common.loading')}</div>}
+            {pageFailed && (
+              <div className="load-more" role="alert">
+                <span>{t('atoms.pageFailed')} </span>
+                <button type="button" className="btn" onClick={loadMore}>{t('atoms.retryPage')}</button>
+              </div>
+            )}
           </div>
         )}
       </div>
-
-      {snack && (
-        <div className="snackbar" role="status">
-          <span>{snack.message}</span>
-          {snack.action && (
-            <button className="snackbar-action" onClick={snack.action.run}>
-              {snack.action.label}
-            </button>
-          )}
-          <button className="snackbar-close" onClick={() => setSnack(null)} aria-label={t('window.close')}>
-            <XIcon size={14} />
-          </button>
-        </div>
-      )}
     </div>
   )
 }

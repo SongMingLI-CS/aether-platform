@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
+import CatalogueRefresh from './CatalogueRefresh'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { listConnections, updateConnectionStatus } from '../api'
 import type { ConnectionResponse, ConnectionStatus } from '../types'
 import type { TranslationKey } from '../i18n'
@@ -7,7 +8,6 @@ import {
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  RefreshIcon,
   XIcon,
 } from './Icons'
 import { useSettings } from '../settings'
@@ -38,39 +38,61 @@ export default function ConnectionsView() {
   const [error, setError] = useState<string | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
 
+  const queryVersion = useRef(0)
+  const sending = useRef(false)
+  const [saving, setSaving] = useState(false)
+  const [saveFailed, setSaveFailed] = useState(false)
+  useEffect(() => {
+    const reload = () => {
+      queryVersion.current++
+      setConnections([])
+      setReloadKey(k => k + 1)
+    }
+    window.addEventListener('aether:mirror-updated', reload)
+    return () => window.removeEventListener('aether:mirror-updated', reload)
+  }, [])
+
   const load = useCallback(() => {
+    const version = ++queryVersion.current
     setLoading(true)
     setError(null)
     listConnections({ page, size: PAGE_SIZE, status })
       .then((data) => {
+        if (version !== queryVersion.current) return
+        const lastPage = Math.max(0, Math.ceil(data.totalElements / PAGE_SIZE) - 1)
+        if (page > lastPage) {
+          setConnections([])
+          setPage(lastPage)
+          return
+        }
         setConnections(data.content)
         setTotal(data.totalElements)
       })
-      .catch((e: Error) => setError(e.message))
-      .finally(() => setLoading(false))
+      .catch((e: Error) => { if (version === queryVersion.current) setError(e.message) })
+      .finally(() => { if (version === queryVersion.current) setLoading(false) })
   }, [page, status, reloadKey])
 
   useEffect(() => {
     load()
   }, [load])
 
-  function handleStatus(id: number, next: ConnectionStatus) {
-    const prev = connections.find((c) => c.id === id)
-    if (!prev || prev.status === next) return
-    // Optimistic: when a status filter is active and the new status no longer
-    // matches it, remove the row; otherwise just flip its status. Roll back by
-    // reloading from the server on failure.
-    const shouldHide = status !== '' && status !== next
-    setConnections((list) =>
-      shouldHide
-        ? list.filter((c) => c.id !== id)
-        : list.map((c) => (c.id === id ? { ...c, status: next } : c)),
-    )
-    if (shouldHide) setTotal((v) => Math.max(0, v - 1))
-    updateConnectionStatus(id, next).catch((e: Error) => {
-      setReloadKey((k) => k + 1)
-      setError(e.message)
-    })
+  async function handleStatus(id: number, next: ConnectionStatus) {
+    const prev = connections.find(c => c.id === id)
+    if (sending.current || !prev || prev.status === next) return
+    sending.current = true
+    setSaving(true)
+    setSaveFailed(false)
+    try {
+      // Only remove a filtered row after confirmation. Reload the current page
+      // so a changed filter, a shortened list and the next row are all respected.
+      await updateConnectionStatus(id, next)
+    } catch {
+      setSaveFailed(true)
+    } finally {
+      sending.current = false
+      setSaving(false)
+      setReloadKey(k => k + 1)
+    }
   }
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
@@ -90,12 +112,10 @@ export default function ConnectionsView() {
           <option value="CONFIRMED">{t('connections.status.confirmed')}</option>
           <option value="IGNORED">{t('connections.status.ignored')}</option>
         </select>
-        <button className="btn ghost" onClick={() => setReloadKey((k) => k + 1)}>
-          <RefreshIcon size={16} />
-          {t('common.refresh')}
-        </button>
+        <CatalogueRefresh reload={() => setReloadKey(k => k + 1)} />
       </div>
 
+      {saveFailed && <div className="error" role="alert">{t('connections.unverified')}</div>}
       {error && (
         <div className="error" role="alert">
           <AlertIcon size={16} />
@@ -131,11 +151,11 @@ export default function ConnectionsView() {
               </div>
               {c.status === 'PENDING' && (
                 <div className="conn-actions">
-                  <button className="btn primary" onClick={() => handleStatus(c.id, 'CONFIRMED')}>
+                  <button className="btn primary" disabled={saving} onClick={() => void handleStatus(c.id, 'CONFIRMED')}>
                     <CheckIcon size={16} />
                     {t('connections.confirm')}
                   </button>
-                  <button className="btn" onClick={() => handleStatus(c.id, 'IGNORED')}>
+                  <button className="btn" disabled={saving} onClick={() => void handleStatus(c.id, 'IGNORED')}>
                     <XIcon size={16} />
                     {t('connections.ignore')}
                   </button>

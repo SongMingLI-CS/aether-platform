@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<title>Aether offline regression</title>
+<pre id="result">Running…</pre>
+<script type="module">
+  import { run } from './offline.mjs'
+  const output = document.querySelector('#result')
+  try {
+    const results = await run()
+    output.textContent = results.join('\n')
+    output.dataset.status = results.every(s => s.startsWith('PASS')) ? 'pass' : 'fail'
+  } catch (error) {
+    output.textContent = String(error)
+    output.dataset.status = 'fail'
+  }
+</script>
+</html>

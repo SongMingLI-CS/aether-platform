@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { flushSync } from 'react-dom'
 import './App.css'
 import AtomsView from './components/AtomsView'
+import { useAtomComposer } from './components/useAtomComposer'
 import ConnectionsView from './components/ConnectionsView'
 import GraphView from './components/GraphView'
 import SettingsPanel from './components/SettingsPanel'
@@ -13,6 +14,7 @@ import { GearIcon, MoonIcon, SparklesIcon, SunIcon } from './components/Icons'
 import { useSettings } from './settings'
 import { isMacPlatform } from './platform'
 import { startSync } from './sync'
+import { pingBackend } from './api'
 
 type BackendState = 'loading' | 'online' | 'offline'
 type Tab = 'atoms' | 'connections' | 'graph'
@@ -21,6 +23,8 @@ export default function App() {
   const [state, setState] = useState<BackendState>('loading')
   const [ping, setPing] = useState<string | null>(null)
   const [tab, setTab] = useState<Tab>('atoms')
+  const [selectedId, setSelectedId] = useState<number>()
+  const composer = useAtomComposer()
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -31,13 +35,28 @@ export default function App() {
   const shortcutTheme = isMac ? '⇧⌘D' : 'Ctrl+Shift+D'
 
   useEffect(() => {
-    fetch('/api/ping')
-      .then((res) => res.json())
-      .then((data: { code: number; data?: { status?: string } }) => {
-        setPing(data.data?.status ?? '')
-        setState(data.code === 0 ? 'online' : 'offline')
-      })
-      .catch(() => setState('offline'))
+    let generation = 0
+    const offline = () => {
+      generation++
+      setState('offline')
+    }
+    const check = () => {
+      if (!navigator.onLine) return offline()
+      const request = ++generation
+      void pingBackend().then(data => {
+        if (generation !== request) return
+        setPing(data.status)
+        setState('online')
+      }).catch(() => { if (generation === request) setState('offline') })
+    }
+    check()
+    window.addEventListener('online', check)
+    window.addEventListener('offline', offline)
+    return () => {
+      generation++
+      window.removeEventListener('online', check)
+      window.removeEventListener('offline', offline)
+    }
   }, [])
 
   useEffect(() => {
@@ -96,14 +115,15 @@ export default function App() {
 
   const themeToggleLabel = resolvedTheme === 'dark' ? t('app.theme.toLight') : t('app.theme.toDark')
 
-  function switchTab(next: Tab) {
+  function switchTab(next: Tab, atomId?: number) {
+    const select = () => { setSelectedId(atomId); setTab(next) }
     const doc = document as unknown as {
       startViewTransition?: (cb: () => void) => unknown
     }
     if (typeof doc.startViewTransition === 'function') {
-      doc.startViewTransition(() => flushSync(() => setTab(next)))
+      doc.startViewTransition(() => flushSync(select))
     } else {
-      setTab(next)
+      select()
     }
   }
 
@@ -184,7 +204,7 @@ export default function App() {
           </button>
         </nav>
 
-        {tab === 'atoms' ? <AtomsView /> : tab === 'connections' ? <ConnectionsView /> : <GraphView />}
+        {tab === 'atoms' ? <AtomsView composer={composer} selectedId={selectedId} onBack={() => setSelectedId(undefined)} /> : tab === 'connections' ? <ConnectionsView /> : <GraphView />}
       </main>
 
       {settingsOpen && <SettingsPanel onClose={() => setSettingsOpen(false)} />}
@@ -195,6 +215,7 @@ export default function App() {
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenShortcuts={() => setShortcutsOpen(true)}
           onSwitchTab={switchTab}
+          onOpenAtom={id => switchTab('atoms', id)}
           onNewAtom={() => {
             switchTab('atoms')
             window.setTimeout(() => window.dispatchEvent(new CustomEvent('aether:focus-composer')), 0)

@@ -736,16 +736,6 @@ kbd {
   from { opacity: 0; transform: translate(-50%, 16px); }
   to { opacity: 1; transform: translate(-50%, 0); }
 }
-.snackbar-action {
-  appearance: none;
-  border: none;
-  background: transparent;
-  color: var(--accent);
-  font: inherit;
-  font-weight: 700;
-  cursor: pointer;
-  padding: 0;
-}
 .snackbar-close {
   appearance: none;
   border: none;
@@ -1220,3 +1210,92 @@ kbd {
   .app { padding: 18px 12px 48px; }
   .pagination { justify-content: space-between; }
 }
+
+/* Sync details and recoverable drafts */
+.sync-toggle { cursor: pointer; font-family: inherit; }
+.sync-toggle:hover { border-color: var(--accent); color: var(--text); }
+.sync-dialog {
+  -webkit-app-region: no-drag;
+  width: min(480px, calc(100vw - 32px));
+  max-height: 82dvh;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.sync-dialog::backdrop { background: rgba(10, 14, 22, .5); }
+.sync-dialog .setting-desc { margin: 8px 0 12px; }
+.recovered-draft { padding: 16px 0 0; margin-top: 16px; border-top: 1px solid var(--border); }
+.recovered-draft textarea { display: block; width: 100%; min-height: 86px; margin: 8px 0; resize: vertical; }
+.composer textarea[aria-invalid="true"] { border-color: var(--danger); }
+
+/* Small browser windows and touch screens. */
+@media (max-width: 480px) {
+  .topbar .topbar-inner:not(.mac) { padding: 10px 12px; gap: 8px; }
+  .topbar .header-actions { width: 100%; gap: 6px; }
+  .topbar .status { padding-inline: 8px; gap: 5px; font-size: 12px; }
+  .topbar .sync-toggle { min-height: 36px; }
+  .app:not(.app--graph) { padding-top: 12px; }
+  .app .tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0 0 12px; }
+  .app .tabs .tab { padding: 8px 4px; min-height: 40px; font-size: 13px; }
+  .composer .form-actions { gap: 6px; }
+  .composer .form-actions .composer-tip { margin-right: auto; }
+  /* Keep the status in the document flow, between the composer and filters. */
+  .panel > .composer + .snackbar {
+    position: static;
+    transform: none;
+    animation: none;
+    width: 100%;
+    max-width: 100%;
+    padding: 6px 10px;
+    justify-content: space-between;
+    gap: 6px;
+    overflow-wrap: anywhere;
+    box-shadow: none;
+  }
+  .composer + .snackbar .snackbar-close { min-width: 40px; min-height: 40px; }
+}
+@media (max-width: 359px) {
+  .topbar .status { padding-inline: 6px; }
+  .composer .form-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .composer .form-actions .composer-tip { grid-column: 1 / -1; }
+  .composer .form-actions select { min-width: 0; }
+}
+
+.connection-pick {
+  padding: 10px 14px;
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.connection-dialog {
+  color: var(--text);
+  background: var(--bg);
+  width: min(430px, calc(100% - 28px));
+  max-height: 85dvh;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 18px;
+  margin: auto;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.connection-dialog::backdrop { background: rgb(10 14 22 / 58%); }
+.connection-dialog h2 { font-size: 18px; margin: 0; }
+.connection-preview { padding: 10px 0; border-bottom: 1px solid var(--border); line-height: 1.6; }
+.link-atom[aria-pressed="true"] { color: var(--accent); }
+.graph-actions, .graph-legend { flex-wrap: wrap; }
+@media (max-width: 680px) {
+  .atom-main { flex-direction: column; gap: 6px; align-items: stretch; }
+  .atom-main .atom-body { flex: none; }
+  .atom-actions { gap: 4px; flex-wrap: wrap; }
+  .atom-actions .btn { padding-inline: 7px; font-size: 13px; min-height: 44px; }
+  .atom-actions .btn.square { margin-left: auto; min-width: 44px; }
+  .connection-pick .btn, .graph-actions .btn, .connection-dialog .btn { min-height: 44px; }
+  .graph-toolbar .graph-search { min-width: 0; max-width: 100%; }
+}
+.connection-dialog .connection-preview { max-height: 35dvh; white-space: pre-wrap; overflow: auto; }
+.pending-deletion .form-actions, .connection-dialog .form-actions { flex-wrap: wrap; gap: 8px; }
+.pending-deletion .btn { min-height: 44px; }

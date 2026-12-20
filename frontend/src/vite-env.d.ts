@@ -2,7 +2,9 @@
 
 interface Window {
   aether?: {
-    backendUrl?: string
+    invokeBackend?: (command: import('./transport').BackendCommand) => Promise<
+      { offline: true } | { status: number; body: unknown; retryAfter?: string; searchMode?: 'text' | 'hybrid' }
+    >
     platform?: string
     material?: string
     window?: {

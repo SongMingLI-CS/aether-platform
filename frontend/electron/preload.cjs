@@ -2,7 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron')
 
 // Minimal, safe bridge: expose only what the renderer genuinely needs.
 contextBridge.exposeInMainWorld('aether', {
-  backendUrl: process.env.AETHER_BACKEND_URL || 'http://localhost:8080',
+  invokeBackend: command => ipcRenderer.invoke('backend:invoke', command),
   platform: process.platform,
   material: process.platform === 'darwin' ? 'vibrancy' : process.platform === 'win32' ? 'mica' : 'none',
 

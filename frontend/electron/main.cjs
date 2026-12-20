@@ -10,8 +10,13 @@ const {
 const path = require('node:path')
 const fs = require('node:fs')
 
-const BACKEND_URL = process.env.AETHER_BACKEND_URL || 'http://localhost:8080'
-const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL || ''
+const { pathToFileURL } = require('node:url')
+const { localOrigin, trustedSender, createBackend } = require('./backend.cjs')
+
+const BACKEND_URL = localOrigin(process.env.AETHER_BACKEND_URL || 'http://127.0.0.1:8080')
+const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL ? localOrigin(process.env.VITE_DEV_SERVER_URL) + '/' : ''
+const DOCUMENT_URL = DEV_SERVER_URL || pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href
+const invokeBackend = createBackend(BACKEND_URL)
 const IS_MAC = process.platform === 'darwin'
 
 let mainWindow = null
@@ -135,6 +140,10 @@ function createWindow() {
     },
   })
 
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (url !== DOCUMENT_URL) event.preventDefault()
+  })
   if (DEV_SERVER_URL) {
     mainWindow.loadURL(DEV_SERVER_URL)
   } else {
@@ -189,11 +198,9 @@ function createTray() {
 }
 
 // ---- Native notifications + SSE stream (Epic 3) ----
-function showNotification(connection) {
+function showNotification() {
   if (!Notification.isSupported()) return
-  const pct = ((connection.similarity || 0) * 100).toFixed(1)
-  const body = `${connection.sourceText || ''} → ${connection.targetText || ''}（${pct}%）`
-  new Notification({ title: '发现新的知识连接', body }).show()
+  new Notification({ title: '发现新的知识连接', body: '打开 Aether 查看详情' }).show()
 }
 
 function processSseChunk(buffer) {
@@ -208,9 +215,10 @@ function processSseChunk(buffer) {
     }
     if (eventName === 'connection-discovered' && data) {
       try {
-        showNotification(JSON.parse(data))
-      } catch (err) {
-        console.error('Bad SSE payload:', err)
+        JSON.parse(data)
+        showNotification()
+      } catch {
+        console.error('Bad SSE payload')
       }
     }
   }
@@ -220,7 +228,7 @@ function processSseChunk(buffer) {
 async function subscribeToConnections() {
   const url = `${BACKEND_URL}/api/v1/connections/stream`
   try {
-    const res = await fetch(url, { headers: { Accept: 'text/event-stream' } })
+    const res = await fetch(url, { headers: { Accept: 'text/event-stream' }, redirect: 'error' })
     if (!res.ok || !res.body) throw new Error(`SSE status ${res.status}`)
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
@@ -231,25 +239,33 @@ async function subscribeToConnections() {
       buffer += decoder.decode(value, { stream: true })
       buffer = processSseChunk(buffer)
     }
-  } catch (err) {
-    console.error('SSE stream error:', err.message)
+  } catch {
+    console.error('SSE stream unavailable')
   } finally {
     setTimeout(subscribeToConnections, 5000)
   }
 }
 
-// ---- IPC (window controls + settings persistence) ----
-ipcMain.handle('window:minimize', () => mainWindow?.minimize())
-ipcMain.handle('window:maximize', () => {
+// Sender checks also apply to the pre-existing window controls and local settings.
+function handleLocal(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!trustedSender(event, mainWindow?.webContents, DOCUMENT_URL)) throw new Error('Untrusted renderer')
+    return handler(event, ...args)
+  })
+}
+
+handleLocal('backend:invoke', (_event, command) => invokeBackend(command))
+handleLocal('window:minimize', () => mainWindow?.minimize())
+handleLocal('window:maximize', () => {
   if (!mainWindow) return false
   if (mainWindow.isMaximized()) mainWindow.unmaximize()
   else mainWindow.maximize()
   return mainWindow.isMaximized()
 })
-ipcMain.handle('window:is-maximized', () => !!mainWindow?.isMaximized())
-ipcMain.handle('window:close', () => mainWindow?.close())
-ipcMain.handle('settings:get', () => readSettings())
-ipcMain.handle('settings:set', (_e, data) => writeSettings(data))
+handleLocal('window:is-maximized', () => !!mainWindow?.isMaximized())
+handleLocal('window:close', () => mainWindow?.close())
+handleLocal('settings:get', () => readSettings())
+handleLocal('settings:set', (_e, data) => writeSettings(data))
 
 // ---- Lifecycle ----
 app.whenReady().then(() => {

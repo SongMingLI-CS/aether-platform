@@ -27,6 +27,7 @@ interface Props {
   onOpenSettings: () => void
   onOpenShortcuts: () => void
   onSwitchTab: (tab: Tab) => void
+  onOpenAtom: (id: number) => void
   onNewAtom: () => void
 }
 
@@ -35,6 +36,7 @@ export default function CommandPalette({
   onOpenSettings,
   onOpenShortcuts,
   onSwitchTab,
+  onOpenAtom,
   onNewAtom,
 }: Props) {
   const { t, resolvedTheme, toggleTheme } = useSettings()
@@ -42,6 +44,13 @@ export default function CommandPalette({
   const [query, setQuery] = useState('')
   const [atoms, setAtoms] = useState<AtomResponse[]>([])
   const [searching, setSearching] = useState(false)
+  const [mirrorVersion, setMirrorVersion] = useState(0)
+  useEffect(() => {
+    const invalidate = () => { setAtoms([]); setMirrorVersion(version => version + 1) }
+    window.addEventListener('aether:mirror-updated', invalidate)
+    return () => window.removeEventListener('aether:mirror-updated', invalidate)
+  }, [])
+  const [searchStatus, setSearchStatus] = useState<'text' | 'error' | null>(null)
   const [active, setActive] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
 
@@ -60,20 +69,25 @@ export default function CommandPalette({
   // Debounced hybrid semantic search (unless in "command mode" prefixed with `>`).
   useEffect(() => {
     const q = query.trim()
+    let current = true
+    setSearchStatus(null)
+    setAtoms([])
     if (!q || q.startsWith('>')) {
-      setAtoms([])
       setSearching(false)
       return
     }
     setSearching(true)
     const id = window.setTimeout(() => {
-      searchAtoms(q, 8)
-        .then((hits) => setAtoms(hits.map((h) => h.atom)))
-        .catch(() => setAtoms([]))
-        .finally(() => setSearching(false))
+      searchAtoms(q, 8, textOnly => { if (current && textOnly) setSearchStatus('text') })
+        .then(hits => { if (current) setAtoms(hits.map(h => h.atom)) })
+        .catch(() => { if (current) setSearchStatus('error') })
+        .finally(() => { if (current) setSearching(false) })
     }, 160)
-    return () => window.clearTimeout(id)
-  }, [query])
+    return () => {
+      current = false
+      window.clearTimeout(id)
+    }
+  }, [query, mirrorVersion])
 
   const commands: Command[] = useMemo(
     () => [
@@ -158,12 +172,7 @@ export default function CommandPalette({
     if (item.type === 'command' && item.command) {
       item.command.run()
     } else if (item.type === 'atom' && item.atom) {
-      onSwitchTab('atoms')
-      const keyword = item.atom.contentText.slice(0, 40)
-      window.setTimeout(
-        () => window.dispatchEvent(new CustomEvent('aether:search', { detail: { keyword } })),
-        0,
-      )
+      onOpenAtom(item.atom.id)
       onClose()
     }
   }
@@ -205,7 +214,12 @@ export default function CommandPalette({
           </button>
         </div>
         <div className="palette-list">
-          {items.length === 0 ? (
+          {searchStatus && (
+            <p className="palette-empty" role="status">
+              {t(searchStatus === 'text' ? 'palette.textOnly' : 'palette.searchError')}
+            </p>
+          )}
+          {items.length === 0 && searchStatus === 'error' ? null : items.length === 0 ? (
             <div className="palette-empty">{searching ? t('common.loading') : t('palette.noResults')}</div>
           ) : (
             items.map((item, i) => {

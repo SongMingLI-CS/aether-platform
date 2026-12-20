@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useConnectionSelection } from './useConnectionSelection'
+import CatalogueRefresh from './CatalogueRefresh'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import ForceGraph2D from 'react-force-graph-2d'
 import type { ForceGraphMethods, LinkObject, NodeObject } from 'react-force-graph-2d'
-import { connectAtoms, listAtoms, listAtomConnections, listConnections, updateConnectionStatus } from '../api'
+import { listAtomConnections, loadGraph, updateConnectionStatus } from '../api'
 import type { AtomResponse, ConnectionResponse, ConnectionStatus } from '../types'
 import type { TranslationKey } from '../i18n'
 import { AlertIcon, CheckIcon, CrosshairIcon, LinkIcon, NetworkIcon, RefreshIcon, SearchIcon, XIcon } from './Icons'
@@ -78,34 +80,6 @@ function truncate(text: string, max: number): string {
   return collapsed.length > max ? `${collapsed.slice(0, max)}…` : collapsed
 }
 
-async function fetchAllAtoms(): Promise<AtomResponse[]> {
-  const first = await listAtoms({ page: 0, size: PAGE_SIZE })
-  const total = first.totalElements
-  const all = [...first.content]
-  const pages = Math.ceil(total / PAGE_SIZE)
-  if (pages > 1) {
-    const rest = await Promise.all(
-      Array.from({ length: pages - 1 }, (_, i) => listAtoms({ page: i + 1, size: PAGE_SIZE })),
-    )
-    for (const r of rest) all.push(...r.content)
-  }
-  return all
-}
-
-async function fetchAllConnections(): Promise<ConnectionResponse[]> {
-  const first = await listConnections({ page: 0, size: PAGE_SIZE })
-  const total = first.totalElements
-  const all = [...first.content]
-  const pages = Math.ceil(total / PAGE_SIZE)
-  if (pages > 1) {
-    const rest = await Promise.all(
-      Array.from({ length: pages - 1 }, (_, i) => listConnections({ page: i + 1, size: PAGE_SIZE })),
-    )
-    for (const r of rest) all.push(...r.content)
-  }
-  return all
-}
-
 export default function GraphView() {
   const { t, resolvedTheme, settings } = useSettings()
 
@@ -115,12 +89,19 @@ export default function GraphView() {
   const [error, setError] = useState<string | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
   const [statusFilter, setStatusFilter] = useState<ConnectionStatus | ''>('')
+  const queryVersion = useRef(0)
+  const drawerVersion = useRef(0)
   const [drawer, setDrawer] = useState<Drawer>(null)
   const [drawerConnections, setDrawerConnections] = useState<ConnectionResponse[]>([])
   const [drawerLoading, setDrawerLoading] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
   const [connectMode, setConnectMode] = useState(false)
+  const linking = useConnectionSelection((message, saved) => {
+    showSnack(message)
+    if (saved) setReloadKey(k => k + 1)
+  })
+  const resetLink = linking.reset
   const [snack, setSnack] = useState<string | null>(null)
 
   const containerRef = useRef<HTMLDivElement>(null)
@@ -137,6 +118,11 @@ export default function GraphView() {
   const dropTargetRef = useRef<NodeDatum | null>(null)
   const connectLineRef = useRef<SVGLineElement>(null)
   const snackTimer = useRef<number | null>(null)
+
+  useEffect(() => {
+    resetLink()
+    lastClickRef.current = null
+  }, [connectMode, statusFilter, reloadKey, resetLink])
 
   const [size, setSize] = useState({ width: 0, height: 0 })
   const [palette, setPalette] = useState<Palette>(readPalette)
@@ -158,24 +144,49 @@ export default function GraphView() {
     return () => observer.disconnect()
   }, [])
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    setError(null)
-    autoFitRef.current = false
-    try {
-      const [allAtoms, allLinks] = await Promise.all([fetchAllAtoms(), fetchAllConnections()])
-      setAtoms(allAtoms)
-      setConnections(allLinks)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setLoading(false)
+  useEffect(() => {
+    const invalidate = () => {
+      queryVersion.current++
+      drawerVersion.current++
+      setDrawer(null)
+      setDrawerConnections([])
+      setSearchOpen(false)
+      setAtoms([])
+      setConnections([])
+      setLoading(true)
+      setReloadKey(key => key + 1)
     }
+    window.addEventListener('aether:mirror-updated', invalidate)
+    return () => window.removeEventListener('aether:mirror-updated', invalidate)
   }, [])
 
   useEffect(() => {
-    void load()
-  }, [load, reloadKey])
+    const version = ++queryVersion.current
+    const isCurrent = () => version === queryVersion.current
+    setLoading(true)
+    setError(null)
+    setDrawer(null)
+    setDrawerConnections([])
+    setAtoms([])
+    setConnections([])
+    autoFitRef.current = false
+    selectedIdRef.current = pendingLocateIdRef.current = hoveredIdRef.current = null
+    hoveredLinkIdRef.current = null
+    hoveredNeighborsRef.current.clear()
+    dragSourceRef.current = dropTargetRef.current = null
+    void loadGraph(isCurrent)
+      .then(data => {
+        if (!isCurrent()) return
+        setAtoms(data.atoms)
+        setConnections(data.connections)
+      })
+      .catch(e => { if (isCurrent()) setError(e instanceof Error ? e.message : String(e)) })
+      .finally(() => { if (isCurrent()) setLoading(false) })
+    return () => {
+      queryVersion.current++
+      drawerVersion.current++
+    }
+  }, [reloadKey])
 
   const graphData = useMemo<{
     nodes: GraphNode[]
@@ -223,16 +234,20 @@ export default function GraphView() {
   }, [searchQuery, atoms])
 
   function openDrawer(atom: AtomResponse) {
+    const version = ++drawerVersion.current
+    const isCurrent = () => version === drawerVersion.current
     setDrawer({ kind: 'atom', atom })
     setDrawerConnections([])
-    setDrawerLoading(true)
+    setDrawerLoading(atom.id > 0)
+    if (atom.id < 0) return
     listAtomConnections(atom.id, { page: 0, size: PAGE_SIZE })
-      .then((data) => setDrawerConnections(data.content))
-      .catch(() => setDrawerConnections([]))
-      .finally(() => setDrawerLoading(false))
+      .then(data => { if (isCurrent()) setDrawerConnections(data.content) })
+      .catch(() => { if (isCurrent()) setDrawerConnections([]) })
+      .finally(() => { if (isCurrent()) setDrawerLoading(false) })
   }
 
   function openConnectionDrawer(connection: ConnectionResponse) {
+    drawerVersion.current++
     setDrawer({ kind: 'connection', connection })
   }
 
@@ -274,10 +289,14 @@ export default function GraphView() {
   }
 
   function handleConnectionStatus(id: number, status: ConnectionStatus) {
+    const version = queryVersion.current
+    const request = drawerVersion.current
     updateConnectionStatus(id, status)
       .then((updated) => {
+        if (queryVersion.current !== version) return
         setConnections((prev) => prev.map((c) => (c.id === id ? updated : c)))
-        setDrawer({ kind: 'connection', connection: updated })
+        if (request === drawerVersion.current) setDrawer(current =>
+          current?.kind === 'connection' && current.connection.id === id ? { kind: 'connection', connection: updated } : current)
       })
       .catch((err: Error) => showSnack(err.message))
   }
@@ -372,6 +391,10 @@ export default function GraphView() {
   const linkLineDash = (link: LinkDatum) => (link.connection.origin === 'MANUAL' ? null : [4, 3])
 
   function onNodeClick(node: NodeDatum) {
+    if (connectMode) {
+      linking.pick(node.atom)
+      return
+    }
     const id = node.id
     selectedIdRef.current = id
     const now = Date.now()
@@ -442,7 +465,7 @@ export default function GraphView() {
   }
 
   function onNodeDrag(node: NodeDatum) {
-    if (!connectMode) return
+    if (!connectMode || linking.sourceId || linking.busy) return
     dragSourceRef.current = node
     const target = nearestNodeTo(node)
     dropTargetRef.current = target
@@ -460,12 +483,7 @@ export default function GraphView() {
     const sourceId = Number(source.id)
     const targetId = Number(target.id)
     if (!sourceId || !targetId || sourceId === targetId) return
-    connectAtoms(sourceId, targetId)
-      .then(() => {
-        showSnack(t('connections.created'))
-        setReloadKey((k) => k + 1)
-      })
-      .catch((err: Error) => showSnack(err.message || t('connections.createFailed')))
+    void linking.submit(sourceId, targetId)
   }
 
   function onEngineStop() {
@@ -566,17 +584,11 @@ export default function GraphView() {
             <RefreshIcon size={16} />
             {t('graph.relayout')}
           </button>
-          <button
-            className="btn ghost square"
-            onClick={() => setReloadKey((k) => k + 1)}
-            title={t('common.refresh')}
-            aria-label={t('common.refresh')}
-          >
-            <RefreshIcon size={16} />
-          </button>
+          <CatalogueRefresh compact reload={() => setReloadKey(k => k + 1)} />
         </div>
       </div>
 
+      {linking.prompt}
       {error && (
         <div className="error" role="alert">
           <AlertIcon size={16} />
@@ -602,16 +614,16 @@ export default function GraphView() {
               height={size.height}
               backgroundColor="rgba(0, 0, 0, 0)"
               nodeId="id"
-              nodeLabel={(n) => n.atom.contentText}
-              nodeVal={(n) => Math.min(n.degree, 12) + 1}
+              nodeLabel={(n: NodeDatum) => n.atom.contentText}
+              nodeVal={(n: NodeDatum) => Math.min(n.degree, 12) + 1}
               nodeCanvasObject={paintNode}
               nodePointerAreaPaint={paintNodePointer}
               linkColor={linkColor}
               linkWidth={linkWidth}
               linkLineDash={linkLineDash}
-              linkDirectionalArrowLength={(l) => (l.connection.origin === 'MANUAL' ? 4 : 3)}
+              linkDirectionalArrowLength={(l: LinkDatum) => (l.connection.origin === 'MANUAL' ? 4 : 3)}
               linkDirectionalArrowRelPos={1}
-              linkLabel={(l) =>
+              linkLabel={(l: LinkDatum) =>
                 `${l.connection.sourceText} → ${l.connection.targetText}（${(l.connection.similarity * 100).toFixed(1)}%）`
               }
               onNodeClick={onNodeClick}

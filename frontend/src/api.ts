@@ -1,138 +1,29 @@
-import type {
-  AtomResponse,
-  ConnectionResponse,
-  ConnectionStatus,
-  ContentType,
-  PageResult,
-  Result,
-  SearchHitResponse,
-} from './types'
+import type { AtomResponse, ConnectionResponse, ConnectionStatus, PageResult } from './types'
 import {
-  createTempId,
-  enqueueMutation,
-  getAllAtoms,
-  getAllConnections,
-  putAtomLocal,
-  putConnectionLocal,
-  removeAtomLocal,
-  updateConnectionLocal,
+  cacheConnection, getAllAtoms, getAllConnections, getMirror, invalidateAtom, listMutations,
+  queueAtom, safeConnection, type Draft, type Mirror,
 } from './localdb'
+import {
+  ApiError, VersionCheckUnavailable, allPages, capabilities, connectAtomsRaw, currentAtom, isOfflineError, listAtomsRaw, listConnectionsRaw, requireServerId, searchAtomsRaw,
+  updateConnectionStatusRaw, type AtomQuery, type ConnectionQuery,
+} from './transport'
+import { currentLibrary, deleteOnline, notifyMirror, notifyQueued, withLibrary } from './sync'
 
-const API_BASE = (typeof window !== 'undefined' && window.aether?.backendUrl) || ''
-const V1 = `${API_BASE}/api/v1`
+export { pingBackend } from './transport'
+export type { AtomQuery, ConnectionQuery } from './transport'
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
-    ...init,
-  })
-  const body = (await res.json()) as Result<T>
-  if (!res.ok || body.code !== 0) {
-    throw new Error(body.message || `HTTP ${res.status}`)
-  }
-  return body.data
-}
-
-function atomQs(params: AtomQuery): string {
-  const qs = new URLSearchParams({ page: String(params.page), size: String(params.size) })
-  if (params.keyword) qs.set('keyword', params.keyword)
-  if (params.contentType) qs.set('contentType', params.contentType)
-  return qs.toString()
-}
-
-function connectionQs(params: ConnectionQuery): string {
-  const qs = new URLSearchParams({ page: String(params.page), size: String(params.size) })
-  if (params.status) qs.set('status', params.status)
-  return qs.toString()
-}
-
-function isOfflineError(e: unknown): boolean {
-  return (typeof navigator !== 'undefined' && !navigator.onLine) || e instanceof TypeError
-}
-
-// ---- Raw (always hit the network; throw on failure) ----
-
-export function listAtomsRaw(params: AtomQuery): Promise<PageResult<AtomResponse>> {
-  return request<PageResult<AtomResponse>>(`${V1}/atoms?${atomQs(params)}`)
-}
-
-export function listConnectionsRaw(params: ConnectionQuery): Promise<PageResult<ConnectionResponse>> {
-  return request<PageResult<ConnectionResponse>>(`${V1}/connections?${connectionQs(params)}`)
-}
-
-export function deleteAtomRaw(id: number): Promise<null> {
-  return request<null>(`${V1}/atoms/${id}`, { method: 'DELETE' })
-}
-
-export function updateConnectionStatusRaw(
-  id: number,
-  status: ConnectionStatus,
-): Promise<ConnectionResponse> {
-  return request<ConnectionResponse>(`${V1}/connections/${id}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ status }),
-  })
-}
-
-export function createAtomRaw(payload: { contentText: string; contentType: ContentType }): Promise<AtomResponse> {
-  return request<AtomResponse>(`${V1}/atoms`, { method: 'POST', body: JSON.stringify(payload) })
-}
-
-export function connectAtomsRaw(sourceAtomId: number, targetAtomId: number): Promise<ConnectionResponse> {
-  return request<ConnectionResponse>(`${V1}/connections`, {
-    method: 'POST',
-    body: JSON.stringify({ sourceAtomId, targetAtomId }),
-  })
-}
-
-export async function fetchAllAtoms(): Promise<AtomResponse[]> {
-  const pageSize = 100
-  const first = await listAtomsRaw({ page: 0, size: pageSize })
-  const all = [...first.content]
-  const pages = Math.ceil(first.totalElements / pageSize)
-  if (pages > 1) {
-    const rest = await Promise.all(
-      Array.from({ length: pages - 1 }, (_, i) => listAtomsRaw({ page: i + 1, size: pageSize })),
-    )
-    for (const r of rest) all.push(...r.content)
-  }
-  return all
-}
-
-export async function fetchAllConnections(): Promise<ConnectionResponse[]> {
-  const pageSize = 100
-  const first = await listConnectionsRaw({ page: 0, size: pageSize })
-  const all = [...first.content]
-  const pages = Math.ceil(first.totalElements / pageSize)
-  if (pages > 1) {
-    const rest = await Promise.all(
-      Array.from({ length: pages - 1 }, (_, i) => listConnectionsRaw({ page: i + 1, size: pageSize })),
-    )
-    for (const r of rest) all.push(...r.content)
-  }
-  return all
-}
-
-export interface AtomQuery {
-  page: number
-  size: number
-  keyword?: string
-  contentType?: ContentType | ''
-}
-
-export interface ConnectionQuery {
-  page: number
-  size: number
-  status?: ConnectionStatus | ''
-}
-
-function paginateAtoms(cached: AtomResponse[], params: AtomQuery): PageResult<AtomResponse> {
+function filterAtoms(cached: AtomResponse[], params: AtomQuery) {
   let list = cached
   if (params.contentType) list = list.filter((a) => a.contentType === params.contentType)
   if (params.keyword) {
-    const keyword = params.keyword.toLowerCase()
+    const keyword = params.keyword.trim().toLowerCase()
     list = list.filter((a) => a.contentText.toLowerCase().includes(keyword))
   }
+  return list
+}
+
+function paginateAtoms(cached: AtomResponse[], params: AtomQuery): PageResult<AtomResponse> {
+  const list = filterAtoms(cached, params)
   const start = params.page * params.size
   return {
     totalElements: list.length,
@@ -156,127 +47,159 @@ function paginateConnections(cached: ConnectionResponse[], params: ConnectionQue
   }
 }
 
-export async function listAtoms(params: AtomQuery): Promise<PageResult<AtomResponse>> {
+// A disabled IDB prevents durable writes, but the online catalogue can still be read.
+// Keep a previously observed scope, including a detected library change.
+async function readScope(): Promise<Mirror | null> {
+  const mirror = await getMirror().catch(() => null)
+  if (mirror?.changed || (!mirror && currentLibrary().changed)) throw new Error('知识库已变更，请核对同步详情')
+  return mirror
+}
+
+export async function searchAtoms(query: string, limit = 20, onMode?: (textOnly: boolean) => void) {
+  const mirror = await readScope()
+  return searchAtomsRaw(query, limit, onMode, mirror?.library ?? currentLibrary().library)
+}
+
+export async function selectedAtom(id: number) {
+  requireServerId(id)
+  const mirror = await readScope()
   try {
-    return await listAtomsRaw(params)
+    const library = mirror?.library ?? currentLibrary().library ?? await capabilities()
+    return await currentAtom(id, library)
+  } catch (error) {
+    // A scoped miss is also evidence for the next offline read. Only notify when
+    // a cached entry was removed, or the detail view could reload indefinitely.
+    if (error instanceof ApiError && error.status === 404 && error.code === 40400 && mirror?.library) {
+      if (await invalidateAtom(id, mirror.library)) notifyMirror()
+    }
+    // A definite 404/409 must never resurrect an old cached row.
+    if (!isOfflineError(error) || !mirror?.library) throw error
+    const cached = (await getAllAtoms()).find(atom => atom.id === id)
+    if (!cached) throw error
+    return cached
+  }
+}
+
+// Pending drafts occupy the first slots. At most two server pages are needed for the rest.
+async function pageWithDrafts(params: AtomQuery, mirror: Mirror, drafts: AtomResponse[]): Promise<PageResult<AtomResponse>> {
+  const { page, size } = params
+  const start = page * size
+  const local = filterAtoms(drafts, params)
+  const offset = Math.max(0, start - local.length)
+  const remotePage = Math.floor(offset / size)
+  const first = await listAtomsRaw({ ...params, page: remotePage }, mirror.library)
+  const content = local.slice(start, start + size)
+  content.push(...first.content.slice(offset % size, offset % size + size - content.length))
+  const totalElements = local.length + first.totalElements
+  if (content.length < size && start + content.length < totalElements) {
+    const second = await listAtomsRaw({ ...params, page: remotePage + 1 }, mirror.library)
+    if (second.totalElements !== first.totalElements) throw new Error('列表已变化，请刷新')
+    content.push(...second.content.slice(0, size - content.length))
+  }
+  return { page, size, content, totalElements, totalPages: Math.ceil(totalElements / size) }
+}
+
+export async function listAtoms(params: AtomQuery): Promise<PageResult<AtomResponse>> {
+  const mirror = await readScope()
+  if (!mirror) return listAtomsRaw(params, currentLibrary().library)
+  const rows = await listMutations()
+  try {
+    if (rows.some(row => row.state === 'ready' || row.state === 'verify')) {
+      const cached = await getAllAtoms()
+      // A lost response may already be present on the server. Do not merge an uncertain
+      // intent with its own server copy. A verified mirror remains an atomic baseline.
+      if (mirror.lastSyncAt || rows.some(row => row.state === 'verify')) return paginateAtoms(cached, params)
+      return await pageWithDrafts(params, mirror, cached.filter(atom => atom.id < 0))
+    }
+    return await listAtomsRaw(params, mirror.library)
   } catch (e) {
     if (!isOfflineError(e)) throw e
     const cached = await getAllAtoms()
-    if (cached.length === 0) throw e
+    if (cached.length === 0 && !(await getMirror()).lastSyncAt) throw e
     return paginateAtoms(cached, params)
   }
 }
 
-export function searchAtoms(query: string, limit = 20): Promise<SearchHitResponse[]> {
-  const qs = new URLSearchParams({ query, limit: String(limit) })
-  return request<SearchHitResponse[]>(`${V1}/atoms/search?${qs.toString()}`)
+export async function createAtom(payload: Draft): Promise<AtomResponse> {
+  const saved = await queueAtom(payload)
+  notifyMirror(false)
+  void notifyQueued()
+  return saved
 }
 
-export async function createAtom(payload: { contentText: string; contentType: ContentType }): Promise<AtomResponse> {
-  try {
-    const created = await createAtomRaw(payload)
-    await putAtomLocal(created)
-    return created
-  } catch (e) {
-    if (!isOfflineError(e)) throw e
-    const tempId = createTempId()
-    const now = new Date().toISOString()
-    const tempAtom: AtomResponse = {
-      id: tempId,
-      contentText: payload.contentText,
-      contentType: payload.contentType,
-      createdAt: now,
-      updatedAt: now,
-      version: 0,
-    }
-    await putAtomLocal(tempAtom)
-    await enqueueMutation({
-      kind: 'CREATE_ATOM',
-      payload: { tempId, contentText: payload.contentText, contentType: payload.contentType },
-      createdAt: Date.now(),
-    })
-    return tempAtom
-  }
+// Deletion is online-only. Automatic recovery is limited to receipt lookups.
+export async function deleteAtom(id: number, version: number): Promise<null> {
+  requireServerId(id)
+  if (!Number.isSafeInteger(version) || version < 0 || version >= Number.MAX_SAFE_INTEGER) throw new VersionCheckUnavailable()
+  return deleteOnline(id, version)
 }
 
-export async function deleteAtom(id: number): Promise<null> {
+async function connections(params: ConnectionQuery, atomId?: number): Promise<PageResult<ConnectionResponse>> {
   try {
-    return await deleteAtomRaw(id)
+    const mirror = await readScope()
+    const page = await listConnectionsRaw(params, atomId, mirror?.library ?? currentLibrary().library)
+    return { ...page, content: page.content.map(safeConnection) }
   } catch (e) {
-    if (!isOfflineError(e)) throw e
-    await removeAtomLocal(id)
-    await enqueueMutation({ kind: 'DELETE_ATOM', payload: { id }, createdAt: Date.now() })
-    return null
-  }
-}
-
-export async function listConnections(params: ConnectionQuery): Promise<PageResult<ConnectionResponse>> {
-  try {
-    return await listConnectionsRaw(params)
-  } catch (e) {
-    if (!isOfflineError(e)) throw e
+    if (!isOfflineError(e) || !(await getMirror()).lastSyncAt) throw e
     const cached = await getAllConnections()
-    if (cached.length === 0) throw e
-    return paginateConnections(cached, params)
+    const rows = atomId ? cached.filter(c => c.sourceAtomId === atomId || c.targetAtomId === atomId) : cached
+    return paginateConnections(rows, params)
   }
 }
 
-export function listAtomConnections(
-  id: number,
-  params: { page: number; size: number },
-): Promise<PageResult<ConnectionResponse>> {
-  const qs = new URLSearchParams({ page: String(params.page), size: String(params.size) })
-  return request<PageResult<ConnectionResponse>>(`${V1}/atoms/${id}/connections?${qs.toString()}`)
+export function listConnections(params: ConnectionQuery) {
+  return connections(params)
 }
 
-export async function updateConnectionStatus(
-  id: number,
-  status: ConnectionStatus,
-): Promise<ConnectionResponse> {
-  try {
-    return await updateConnectionStatusRaw(id, status)
-  } catch (e) {
-    if (!isOfflineError(e)) throw e
-    await updateConnectionLocal(id, { status })
-    await enqueueMutation({ kind: 'UPDATE_CONNECTION_STATUS', payload: { id, status }, createdAt: Date.now() })
-    const cached = await getAllConnections()
-    const found = cached.find((c) => c.id === id)
-    if (found) return { ...found, status }
-    throw e
-  }
+// One page per stream at a time. A stale or torn read must not replace the graph.
+export async function loadGraph(isCurrent: () => boolean) {
+  const [atoms, connections] = await Promise.all([
+    allPages(listAtoms, isCurrent, true),
+    allPages(listConnections, isCurrent),
+  ])
+  return { atoms, connections }
 }
 
-// NOTE: the backend currently only auto-discovers connections (no manual
-// "create connection" endpoint). This is the target API once it is added.
-export async function connectAtoms(sourceAtomId: number, targetAtomId: number): Promise<ConnectionResponse> {
-  try {
-    const created = await connectAtomsRaw(sourceAtomId, targetAtomId)
-    await putConnectionLocal(created)
-    return created
-  } catch (e) {
-    if (!isOfflineError(e)) throw e
-    const tempConnectionId = createTempId()
-    const atoms = await getAllAtoms()
-    const source = atoms.find((a) => a.id === sourceAtomId)
-    const target = atoms.find((a) => a.id === targetAtomId)
-    const tempConnection: ConnectionResponse = {
-      id: tempConnectionId,
-      sourceAtomId,
-      targetAtomId,
-      sourceText: source?.contentText ?? '',
-      targetText: target?.contentText ?? '',
-      similarity: 1,
-      status: 'CONFIRMED',
-      origin: 'MANUAL',
-      reason: '',
-      createdAt: new Date().toISOString(),
-    }
-    await putConnectionLocal(tempConnection)
-    await enqueueMutation({
-      kind: 'CONNECT_ATOMS',
-      payload: { tempConnectionId, sourceAtomId, targetAtomId },
-      createdAt: Date.now(),
-    })
-    return tempConnection
+export async function listAtomConnections(id: number, params: { page: number; size: number }) {
+  requireServerId(id)
+  return connections(params, id)
+}
+
+function checkedEdge(edge: ConnectionResponse, status: ConnectionStatus) {
+  requireServerId(edge.id)
+  requireServerId(edge.sourceAtomId)
+  requireServerId(edge.targetAtomId)
+  if (edge.sourceAtomId === edge.targetAtomId || edge.status !== status ||
+      typeof edge.sourceText !== 'string' || typeof edge.targetText !== 'string' ||
+      !Number.isFinite(edge.similarity) || edge.similarity < 0 || edge.similarity > 1 ||
+      !Number.isFinite(Date.parse(edge.createdAt))) {
+    throw new Error('Invalid connection response')
   }
+  return safeConnection(edge)
+}
+
+export async function updateConnectionStatus(id: number, status: ConnectionStatus) {
+  requireServerId(id)
+  return withLibrary(async library => {
+    const edge = checkedEdge(await updateConnectionStatusRaw(id, status, library), status)
+    if (edge.id !== id) throw new Error('Unexpected connection id')
+    await cacheConnection(edge, library)
+    notifyMirror(false)
+    return edge
+  })
+}
+
+export async function connectAtoms(sourceAtomId: number, targetAtomId: number) {
+  requireServerId(sourceAtomId)
+  requireServerId(targetAtomId)
+  if (sourceAtomId === targetAtomId) throw new Error('Choose two different atoms')
+  return withLibrary(async library => {
+    const edge = checkedEdge(await connectAtomsRaw(sourceAtomId, targetAtomId, library), 'CONFIRMED')
+    const matches = (edge.sourceAtomId === sourceAtomId && edge.targetAtomId === targetAtomId) ||
+      (edge.sourceAtomId === targetAtomId && edge.targetAtomId === sourceAtomId)
+    if (!matches || edge.origin !== 'MANUAL') throw new Error('Unexpected connection pair or origin')
+    await cacheConnection(edge, library)
+    notifyMirror(false)
+    return edge
+  })
 }

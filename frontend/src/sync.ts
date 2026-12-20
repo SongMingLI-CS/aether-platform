@@ -1,165 +1,363 @@
 import {
-  connectAtomsRaw,
-  createAtomRaw,
-  deleteAtomRaw,
-  fetchAllAtoms,
-  fetchAllConnections,
-  updateConnectionStatusRaw,
-} from './api'
-import { getMeta, listMutations, removeMutation, replaceAtoms, replaceConnections, setMeta } from './localdb'
-
-export type SyncStatus = 'idle' | 'syncing' | 'offline' | 'error'
+  acknowledge, beginDeletion, bindLocalDraft, deferDelivery, finishDeletion, getMirror, invalidateAtom,
+  listDeletions, listMutations, observeLibrary, replaceMirror, type PendingDelete,
+  sameLibrary, transition, type Library, type LocalMutation, type Pending,
+} from './localdb'
+import {
+  ApiError, InvalidResponse, VersionCheckUnavailable, createAtomRaw, currentAtom, deleteAtomRaw,
+  deleteWithReceipt, deletionConfirmed, fetchMirror, isOfflineError, readCapabilities, receipt,
+} from './transport'
 
 export interface SyncSnapshot {
-  status: SyncStatus
+  status: 'idle' | 'syncing' | 'offline' | 'error' | 'changed'
   pending: number
   lastSyncAt: number | null
+  items: LocalMutation[]
+  deletions: PendingDelete[]
+  library: Library | null
 }
 
 type Listener = (snapshot: SyncSnapshot) => void
 
+let channel: BroadcastChannel | undefined
+let libraryChanged = false
 let started = false
-let status: SyncStatus = 'idle'
-let pending = 0
-let lastSyncAt: number | null = null
+let running: Promise<void> | undefined
+let requestedPull = false
+let requestedPass = false
+let snapshot: SyncSnapshot = { status: 'idle', pending: 0, lastSyncAt: null, items: [], deletions: [], library: null }
 const listeners = new Set<Listener>()
 
-function emit() {
-  const snapshot: SyncSnapshot = { status, pending, lastSyncAt }
-  listeners.forEach((listener) => listener(snapshot))
+export function currentLibrary() {
+  return { library: snapshot.library, changed: libraryChanged }
 }
 
-function isOnline(): boolean {
-  return typeof navigator === 'undefined' || navigator.onLine
-}
-
-async function refreshPending() {
-  pending = (await listMutations()).length
-}
-
-/**
- * Pull the full atom/connection mirror from the backend into the local store.
- * This is what makes reads offline-capable: once pulled, every read can be
- * served from IndexedDB without the network.
- */
-export async function pull(): Promise<void> {
-  if (!isOnline()) {
-    status = 'offline'
-    emit()
-    return
+// Notify peers without sending note contents, IDs or drafts. Receiving a signal
+// reads this origin's committed IndexedDB state and never starts another pull.
+function mirrorChannel() {
+  if (!channel && typeof BroadcastChannel !== 'undefined') {
+    try { channel = new BroadcastChannel('aether-mirror-v2') } catch { /* storage partitioned */ }
   }
-  status = 'syncing'
-  emit()
-  try {
-    const [atoms, connections] = await Promise.all([fetchAllAtoms(), fetchAllConnections()])
-    await replaceAtoms(atoms)
-    await replaceConnections(connections)
-    lastSyncAt = Date.now()
-    await setMeta('lastSyncAt', String(lastSyncAt))
-    status = 'idle'
-  } catch {
-    status = 'error'
-  }
-  emit()
+  return channel
 }
 
-async function loadIdMap(): Promise<Map<number, number>> {
-  const raw = await getMeta('tempIdMap')
-  if (!raw) return new Map()
-  try {
-    return new Map<number, number>(JSON.parse(raw) as [number, number][])
-  } catch {
-    return new Map()
-  }
+export function notifyMirror(local = true) {
+  if (local) window.dispatchEvent(new Event('aether:mirror-updated'))
+  try { mirrorChannel()?.postMessage('refresh') } catch { /* optional cross-tab refresh */ }
 }
 
-async function saveIdMap(map: Map<number, number>): Promise<void> {
-  await setMeta('tempIdMap', JSON.stringify(Array.from(map.entries())))
-}
-
-/**
- * Replay queued mutations to the backend in order, reconciling temporary
- * negative ids (offline-created atoms/connections) with their server ids.
- * A persistent tempId -> realId map survives partial flushes; after a full
- * replay the local mirror is refreshed from the server.
- */
-export async function flush(): Promise<void> {
-  if (!isOnline()) return
-  const mutations = await listMutations()
-  if (mutations.length === 0) return
-  status = 'syncing'
-  emit()
-
-  const idMap = await loadIdMap()
-  let processed = 0
-
-  for (const mutation of mutations) {
-    try {
-      if (mutation.kind === 'CREATE_ATOM') {
-        const { tempId, contentText, contentType } = mutation.payload
-        const created = await createAtomRaw({ contentText, contentType })
-        idMap.set(tempId, created.id)
-      } else if (mutation.kind === 'CONNECT_ATOMS') {
-        const { sourceAtomId, targetAtomId } = mutation.payload
-        await connectAtomsRaw(idMap.get(sourceAtomId) ?? sourceAtomId, idMap.get(targetAtomId) ?? targetAtomId)
-      } else if (mutation.kind === 'DELETE_ATOM') {
-        await deleteAtomRaw(idMap.get(mutation.payload.id) ?? mutation.payload.id)
-      } else if (mutation.kind === 'UPDATE_CONNECTION_STATUS') {
-        await updateConnectionStatusRaw(idMap.get(mutation.payload.id) ?? mutation.payload.id, mutation.payload.status)
-      }
-      await removeMutation(mutation.id as number)
-      processed++
-    } catch {
-      break
-    }
-  }
-
-  await saveIdMap(processed === mutations.length ? new Map() : idMap)
-  await refreshPending()
-
-  if (processed > 0) {
-    // Refresh the mirror from the (now updated) server for a consistent view.
-    await pull()
-    return
-  }
-  status = isOnline() ? 'idle' : 'offline'
-  emit()
-}
-
-async function syncNow() {
-  await pull()
-  await flush()
+function emit(patch: Partial<SyncSnapshot>) {
+  snapshot = { ...snapshot, ...patch }
+  listeners.forEach(listener => listener(snapshot))
 }
 
 export function subscribe(listener: Listener): () => void {
   listeners.add(listener)
-  listener({ status, pending, lastSyncAt })
-  return () => {
-    listeners.delete(listener)
+  listener(snapshot)
+  return () => { listeners.delete(listener) }
+}
+
+async function refresh(status: SyncSnapshot['status']) {
+  const [mirror, items, deletions] = await Promise.all([getMirror(), listMutations(), listDeletions()])
+  libraryChanged = mirror.changed
+  emit({
+    status: mirror.changed ? 'changed' : status === 'changed' ? 'idle' : status,
+    lastSyncAt: mirror.lastSyncAt, pending: items.length + deletions.length, items, deletions, library: mirror.library,
+  })
+}
+
+async function exclusive<T>(fn: () => Promise<T>): Promise<T> {
+  // The unique receipt and local revision checks remain authoritative without Web Locks.
+  if (navigator.locks) return navigator.locks.request('aether-sync-v2', fn)
+  return fn()
+}
+
+async function inspectLibrary(requireVersion = false) {
+  const caps = await readCapabilities(requireVersion)
+  const { library } = caps
+  const mirror = await observeLibrary(library)
+  libraryChanged = mirror.changed
+  if (mirror.changed) {
+    emit({ status: 'changed', library: mirror.library })
+    notifyMirror()
+    throw new Error('知识库或恢复代次已变更，请返回原库核对')
+  }
+  return caps
+}
+
+async function checkLibrary() {
+  return (await inspectLibrary()).library
+}
+
+export function withLibrary<T>(fn: (library: Library, supportsDeleteReceipt: boolean) => Promise<T>, options?: { requireVersion: boolean }): Promise<T> {
+  return exclusive(async () => {
+    if (!navigator.onLine) throw new Error('此操作需要联网确认')
+    const caps = await inspectLibrary(options?.requireVersion)
+    return fn(caps.library, caps.supportsDeleteReceipt)
+  })
+}
+
+export async function bindDraft(id: number) {
+  await withLibrary(library => bindLocalDraft(id, library))
+  await flush()
+}
+
+async function recover(row: Pending, library: Library) {
+  const result = await receipt(row, library)
+  if (!result) return false
+  const atom = result.visible ? await currentAtom(result.resourceId, library).catch(error => {
+    if (error instanceof ApiError && error.code === 40400 && error.status === 404) {
+      throw new InvalidResponse('原子状态已变更，请重新核对回执')
+    }
+    throw error
+  }) : null
+  if (atom && (atom.contentText !== row.payload.contentText || atom.contentType !== row.payload.contentType))
+    throw new InvalidResponse('回执对应的内容与原稿不一致，请保留原稿并核对')
+  await acknowledge(row, result.resourceId, atom)
+  return true
+}
+
+async function deliver(row: Pending, library: Library) {
+  if (!sameLibrary(row.library, library)) throw new Error('知识库身份不符')
+  try {
+    if (row.state === 'verify' && await recover(row, library)) return
+    if (!await transition(row, 'verify')) return
+    try {
+      const atom = await createAtomRaw(row.payload, library, row.operationId)
+      await acknowledge(row, atom.id, atom)
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 41001 && await recover(row, library)) return
+      throw error
+    }
+  } catch (error) {
+    if (error instanceof InvalidResponse) {
+      await deferDelivery(row)
+      return
+    }
+    if (error instanceof ApiError) {
+      if (error.status === 429 || error.status >= 500) {
+        if (await deferDelivery(row, error.status, error.retryAt)) return 'throttled'
+        return
+      }
+      if (error.status === 400 || error.code === 40902 || error.status === 422) {
+        await transition(row, 'rejected', error.code)
+        return
+      }
+    }
+    throw error
   }
 }
+
+// Automatic recovery may read receipts but must never issue a destructive request.
+async function verifyDeletions(library: Library) {
+  for (const row of await listDeletions()) {
+    if (!sameLibrary(row.library, library)) continue
+    let confirmed: boolean
+    try {
+      confirmed = await deletionConfirmed(row)
+    } catch (error) {
+      // A mismatched receipt is specific to this intent. Keep its tombstone but
+      // still check the others. Avoid hammering a rate-limited or unhealthy route.
+      if (error instanceof InvalidResponse) continue
+      if (error instanceof ApiError && (error.status === 429 || error.status >= 500)) break
+      throw error
+    }
+    if (confirmed) await finishDeletion(row)
+  }
+}
+
+async function sendDeletion(row: PendingDelete) {
+  try {
+    await deleteWithReceipt(row)
+    await finishDeletion(row)
+  } catch (error) {
+    // Only definitive failures release the intent. A timeout, invalid body, or
+    // an operation identity conflict must remain available for inspection.
+    if (error instanceof ApiError && [40000, 40400, 40900, 41200, 42800].includes(error.code)) {
+      await finishDeletion(row)
+    }
+    throw error
+  }
+}
+
+async function deletionUpdated() {
+  notifyMirror()
+  try { await refresh(navigator.onLine ? 'idle' : 'offline') }
+  catch { emit({ status: 'error' }) }
+}
+
+export async function deleteOnline(id: number, version: number) {
+  return withLibrary(async (library, supported) => {
+    if ((await listDeletions()).some(row => row.id === id)) throw new Error('删除结果待核对')
+    try {
+      if (!supported) {
+        // Compatibility with a positively identified V5 service. Never downgrade
+        // an existing key or an ambiguous V6 response to an unguarded request.
+        await invalidateAtom(id, library)
+        return await deleteAtomRaw(id, library, version)
+      }
+      await sendDeletion(await beginDeletion(id, version, library))
+      return null
+    } finally { await deletionUpdated() }
+  }, { requireVersion: true })
+}
+
+async function reviewDeletion(row: PendingDelete, retry: boolean) {
+  await withLibrary(async (library, supported) => {
+    if (!supported) throw new VersionCheckUnavailable()
+    const entry = (await listDeletions()).find(item => item.id === row.id && item.version === row.version &&
+      item.operationId === row.operationId && sameLibrary(item.library, library) && sameLibrary(item.library, row.library))
+    if (!entry) throw new Error('删除记录已变更')
+    try {
+      if (await deletionConfirmed(entry) || !retry) await finishDeletion(entry)
+      else await sendDeletion(entry)
+      await updateMirror(library)
+    } finally { await deletionUpdated() }
+  }, { requireVersion: true })
+}
+
+export const retryDeletion = (row: PendingDelete) => reviewDeletion(row, true)
+export const dismissDeletion = (row: PendingDelete) => reviewDeletion(row, false)
+
+async function updateMirror(library: Library, compare = false) {
+  await verifyDeletions(library)
+  const base = await getMirror()
+  const { atoms, edges } = await fetchMirror(library)
+  const applied = sameLibrary(library, await checkLibrary()) && await replaceMirror(base, atoms, edges, compare)
+  if (!applied) throw new Error('同步期间数据已变化，请重新核对')
+  return applied !== 'unchanged'
+}
+
+type CatalogueResult = 'updated' | 'pending' | 'changed' | 'error' | 'offline'
+let catalogueRead: Promise<CatalogueResult> | undefined
+
+// Refresh the complete scoped snapshot, even when the visible list is filtered.
+// Reading the catalogue must not retry a POST or override the outbox backoff.
+export function refreshCatalogue(): Promise<CatalogueResult> {
+  return readCatalogue(false)
+}
+
+let explicitRefresh = false
+
+function readCatalogue(background: boolean): Promise<CatalogueResult> {
+  if (!background) explicitRefresh = true
+  if (catalogueRead) return catalogueRead
+  catalogueRead = exclusive<CatalogueResult>(async () => {
+    if (!navigator.onLine) {
+      await refresh('offline')
+      return 'offline'
+    }
+    await refresh('syncing')
+    const updated = await updateMirror(await checkLibrary(), background)
+    await refresh('idle')
+    if (updated || explicitRefresh) notifyMirror()
+    if (snapshot.status === 'changed') return 'changed'
+    return snapshot.pending ? 'pending' : 'updated'
+  }).catch(async (error): Promise<CatalogueResult> => {
+    const status = isOfflineError(error) ? 'offline' : 'error'
+    try { await refresh(status) }
+    catch { emit({ status: 'error' }) }
+    return libraryChanged ? 'changed' : status
+  }).finally(() => { catalogueRead = undefined; explicitRefresh = false })
+  return catalogueRead
+}
+
+async function synchronize(force: boolean) {
+  if (!navigator.onLine) return refresh('offline')
+  const all = await listMutations()
+  const now = Date.now()
+  // Unlike an isolated item failure, a 429 or a 503 with Retry-After
+  // applies to the whole creation queue, across restarts and manual retries.
+  const paused = all.some(row => row.state === 'verify' && row.throttled && row.nextAttemptAt && row.nextAttemptAt > now)
+  const rows = paused ? [] : all.filter((row): row is Pending =>
+    (row.state === 'ready' || row.state === 'verify') && (force || !row.nextAttemptAt || row.nextAttemptAt <= now))
+  if (!force && !rows.length) return refresh(snapshot.status)
+  await refresh('syncing')
+  const library = await checkLibrary()
+  let replaced = false
+  try {
+    for (const row of rows) {
+      if (await deliver(row, library) === 'throttled') {
+        await refresh('idle')
+        return
+      }
+    }
+    await updateMirror(library)
+    replaced = true
+    await refresh('idle')
+  } finally {
+    // A receipt or rejection may already be durable even if the full pull failed.
+    if (rows.length || replaced) notifyMirror()
+  }
+}
+
+function schedule(force: boolean, newIntent = false): Promise<void> {
+  requestedPull ||= force
+  if (running) {
+    requestedPass ||= newIntent || force
+    return running
+  }
+  running = (async () => {
+    do {
+      const full = requestedPull
+      requestedPass = requestedPull = false
+      try {
+        await exclusive(() => synchronize(full))
+      } catch (error) {
+        try { await refresh(isOfflineError(error) ? 'offline' : 'error') }
+        catch { emit({ status: 'error' }) }
+      }
+    } while (requestedPass)
+  })().finally(() => { running = undefined })
+  return running
+}
+
+export const pull = () => schedule(true)
+export const flush = () => schedule(false)
+export const notifyQueued = () => schedule(false, true)
 
 export function startSync(): void {
   if (started) return
   started = true
-
-  if (!isOnline()) {
-    status = 'offline'
-    emit()
-  }
-
-  window.addEventListener('online', () => void syncNow())
-  window.addEventListener('offline', () => {
-    status = 'offline'
-    emit()
+  mirrorChannel()?.addEventListener('message', event => {
+    if (event.data !== 'refresh') return
+    window.dispatchEvent(new Event('aether:mirror-updated'))
+    void refresh(snapshot.status).catch(() => emit({ status: 'error' }))
   })
-
-  void refreshPending().then(emit)
-  void syncNow()
-
-  // Background poll: keep the pending count fresh and catch up while online.
-  window.setInterval(() => {
-    void refreshPending().then(emit)
-    if (isOnline()) void flush()
-  }, 5000)
+  // A tab can be suspended for hours. Read the current library once on
+  // resumption. Never force a creation retry or a DELETE on a visibility event.
+  let hidden = document.visibilityState === 'hidden'
+  let resumeTimer: number | undefined
+  let waitingForCatalogue = false
+  const resume = () => {
+    window.clearTimeout(resumeTimer)
+    resumeTimer = window.setTimeout(() => {
+      if (document.visibilityState !== 'visible' || !navigator.onLine) return
+      // Another foreground transition may postdate the in-flight snapshot.
+      // Coalesce all such transitions into one follow-up, only while visible.
+      if (!catalogueRead) {
+        void readCatalogue(true)
+      } else if (!waitingForCatalogue) {
+        waitingForCatalogue = true
+        void catalogueRead.then(() => {
+          waitingForCatalogue = false
+          if (document.visibilityState === 'visible' && navigator.onLine) resume()
+        })
+      }
+    }, 120)
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      hidden = true
+      window.clearTimeout(resumeTimer)
+    } else if (hidden && document.visibilityState === 'visible') {
+      hidden = false
+      resume()
+    }
+  })
+  window.addEventListener('pageshow', event => { if (event.persisted) resume() })
+  window.addEventListener('online', () => void pull())
+  window.addEventListener('offline', () => emit({ status: libraryChanged ? 'changed' : 'offline' }))
+  void pull()
+  window.setInterval(() => void flush(), 5000)
 }

@@ -1,0 +1,1104 @@
+// Open /tests/offline.html on the local Vite dev server. No network or existing DB is used.
+// Each case gets a separate database and a fresh instance of the application modules.
+const libraryId = '11223344-1111-4321-8000-123456789012'
+const sample = { contentText: '  synthetic 今天  ', contentType: 'TEXT' }
+const rawOpen = indexedDB.open.bind(indexedDB)
+const check = (ok, detail) => { if (!ok) throw new Error(detail) }
+const tick = () => new Promise(resolve => setTimeout(resolve, 20))
+const page = content => ({ content, page: 0, size: 100, totalElements: content.length, totalPages: content.length ? 1 : 0 })
+const note = id => ({ ...sample, id, version: 0, updatedAt: '2026-01-01T00:00:00Z', createdAt: '2026-01-01T00:00:00Z' })
+const response = (data, status = 200, code = 0) => Response.json({ code, data }, { status })
+
+function service() {
+  const state = {
+    epoch: '1', online: true, legacy: false, lose: false, conflict: false, broken: false,
+    notes: [], edges: [], posts: [], searches: 0, lookups: 0, otherWrites: 0, receipts: new Map(),
+  }
+  state.fetch = async (url, options = {}) => {
+    if (!state.online) throw new TypeError('offline')
+    const path = new URL(url, location.href).pathname.replace('/api/v1/', '')
+    const method = options.method ?? 'GET'
+    const headers = new Headers(options.headers)
+    if (path === 'capabilities') return state.legacy ? response(null, 404, 40400)
+      : response({ libraryId, epoch: state.epoch, protocolVersion: 1, features: state.createOnly ? ['atom-create-v1'] : ['atom-create-v1', 'atom-version-v1'] })
+    if (path.startsWith('operations/')) {
+      state.lookups++
+      const id = state.receipts.get(path.split('/').pop())
+      return id ? response({ operationId: path.split('/').pop(), libraryId, epoch: state.epoch,
+        resourceId: id, visible: state.notes.some(a => a.id === id), appliedVersion: 0, appliedAt: note(id).createdAt })
+        : response(null, 404, 40400)
+    }
+    if (path === 'atoms' && method === 'POST') {
+      const key = headers.get('Idempotency-Key')
+      state.posts.push({ key, body: JSON.parse(options.body), libraryId: headers.get('X-Library-Id'), epoch: headers.get('X-Library-Epoch') })
+      await tick()
+      if (state.conflict) return response(null, 409, 40902)
+      let id = key && state.receipts.get(key)
+      if (!id) {
+        id = 100 + state.notes.length
+        state.notes.push({ ...note(id), ...JSON.parse(options.body) })
+        if (key) state.receipts.set(key, id)
+      }
+      if (state.lose) { state.online = false; throw new TypeError('response lost after commit') }
+      return response(state.notes.find(n => n.id === id), 201)
+    }
+    if (method !== 'GET') {
+      state.otherWrites++
+      if (method === 'DELETE') {
+        const id = Number(path.split('/').pop())
+        state.expectedVersion = headers.get('X-Expected-Version')
+        if (state.expectedVersion !== String(state.notes.find(a => a.id === id)?.version)) return response(null, 412, 41200)
+        state.notes = state.notes.filter(a => a.id !== id)
+        state.edges = state.edges.filter(e => e.sourceAtomId !== id && e.targetAtomId !== id)
+        return response(null)
+      }
+      return response(null, 400, 40000)
+    }
+    if (path === 'atoms/search') { state.searches++; return response([]) }
+    if (path === 'atoms') {
+      const params = new URL(url, location.href).searchParams
+      const pageNo = Number(params.get('page'))
+      const size = Number(params.get('size') ?? '100')
+      return response({ ...page(state.notes), content: state.notes.slice(pageNo * size, (pageNo + 1) * size), page: pageNo, size })
+    }
+    if (path === 'connections') return state.broken ? response(null, 503, 50000) : response(page(state.edges))
+    const atom = state.notes.find(a => path === 'atoms/' + a.id)
+    return atom ? response(atom) : response(null, 404, 40400)
+  }
+  return state
+}
+
+function seedV1(name) {
+  return new Promise((resolve, reject) => {
+    const open = rawOpen(name, 1)
+    open.onupgradeneeded = () => {
+      const db = open.result
+      const atoms = db.createObjectStore('atoms', { keyPath: 'id' })
+      atoms.put(note(-1))
+      atoms.put(note(-2))
+      db.createObjectStore('connections', { keyPath: 'id' })
+      const outbox = db.createObjectStore('outbox', { keyPath: 'id', autoIncrement: true })
+      outbox.add({ kind: 'CREATE_ATOM', payload: { ...sample, tempId: -1 }, createdAt: 1 })
+      outbox.add({ kind: 'DELETE_ATOM', payload: { id: -1 }, createdAt: 2 })
+      db.createObjectStore('meta', { keyPath: 'key' }).put({ key: 'tempIdMap', value: '[[-1,9]]' })
+    }
+    open.onerror = () => reject(open.error)
+    open.onsuccess = () => { open.result.close(); resolve() }
+  })
+}
+
+// This fixture deliberately leaves the version-only backend cases intact.
+function deletingServer(net, win) {
+  const original = win.fetch
+  const server = { sends: [], queries: [], records: new Map(), mode: 'ok', delta: {}, support: true }
+  win.fetch = async (url, init) => {
+    if (!net.online) throw new win.TypeError('offline')
+    const route = String(url).split('?')[0]
+    if (route.endsWith('/capabilities') && server.support) return response({
+      libraryId, epoch: net.epoch, protocolVersion: 1, features: ['atom-create-v1', 'atom-version-v1', 'atom-delete-v1'],
+    })
+    if (route.includes('/operations/')) {
+      const key = route.split('/').pop()
+      server.queries.push(key)
+      const row = server.records.get(key)
+      return row ? response({ ...row, ...server.delta }) : response(null, 404, 40400)
+    }
+    if (init?.method !== 'DELETE') return original(url, init)
+    const headers = new Headers(init.headers)
+    const key = headers.get('Idempotency-Key')
+    const id = Number(route.split('/').pop())
+    const version = Number(headers.get('X-Expected-Version'))
+    server.sends.push({ key, id, version, epoch: headers.get('X-Library-Epoch') })
+    await tick()
+    if (server.mode === 'before') throw new win.TypeError('request lost')
+    if (!key) return response(null, 400, 40000)
+    if (server.records.has(key)) return response(server.records.get(key))
+    if (net.notes.find(a => a.id === id)?.version !== version) return response(null, 412, 41200)
+    const receipt = { libraryId, epoch: net.epoch, operationId: key, resourceId: id, visible: false,
+      appliedVersion: version + 1, appliedAt: note(id).createdAt, kind: 'DELETE' }
+    server.records.set(key, receipt)
+    net.notes = net.notes.filter(a => a.id !== id)
+    if (server.mode === 'lost') { net.online = false; throw new win.TypeError('response lost') }
+    return response({ ...receipt, ...server.delta })
+  }
+  return server
+}
+
+function visibility(win) {
+  let visible = 'visible'
+  Object.defineProperty(win.document, 'visibilityState', { configurable: true, get: () => visible })
+  return state => {
+    visible = state
+    win.document.dispatchEvent(new win.Event('visibilitychange'))
+  }
+}
+
+async function eventually(test, detail) {
+  for (let i = 0; i < 75; i++) { if (await test()) return; await tick() }
+  throw new Error(detail)
+}
+
+const cases = {
+  async isolatedDeleteVerification({ api, db, sync, net, win }) {
+    const server = deletingServer(net, win)
+    net.notes = [note(1), note(2), note(3)]
+    await sync.pull()
+    const verifiedAt = (await db.getMirror()).lastSyncAt
+    server.mode = 'lost'
+    for (const id of [1, 2]) {
+      net.online = true
+      await Promise.allSettled([api.deleteAtom(id, 0)])
+    }
+    net.online = true
+    const [first, second] = await db.listDeletions()
+    server.records.set(first.operationId, { ...server.records.get(first.operationId), resourceId: 99 })
+    net.notes = [note(4)]
+    const state = await sync.refreshCatalogue()
+    const left = await db.listDeletions()
+    check(left.length === 1 && left[0].operationId === first.operationId && server.queries.includes(second.operationId),
+      'one invalid receipt blocked an unrelated verification')
+    check((await db.getAllAtoms()).map(a => a.id).join() === '4' && state === 'pending' &&
+      (await db.getMirror()).lastSyncAt === verifiedAt, 'invalid receipt blocked a safe mirror refresh or advanced the sync time')
+    check(server.sends.length === 2, 'background recovery resent a DELETE')
+  },
+  async deleteLookupUnavailable({ api, db, sync, net, win }) {
+    const server = deletingServer(net, win)
+    net.notes = [note(1), note(2)]
+    await sync.pull()
+    server.mode = 'before'
+    await Promise.allSettled([api.deleteAtom(1, 0)])
+    const previous = win.fetch
+    win.fetch = (url, init) => String(url).includes('/operations/') ? response(null, 503, 50000) : previous(url, init)
+    net.notes = [note(1), note(3)]
+    const status = await sync.refreshCatalogue()
+    check(status === 'pending' && (await db.getAllAtoms()).map(a => a.id).join() === '3', 'receipt outage blocked independent changes')
+    check(server.sends.length === 1 && (await db.listDeletions()).length === 1, 'uncertain deletion lost or replayed')
+    win.fetch = (url, init) => String(url).includes('/operations/') ? response(null, 403, 40300) : previous(url, init)
+    net.notes.push(note(4))
+    check(await sync.refreshCatalogue() === 'error' && (await db.getAllAtoms()).length === 1, 'continued past a scope or permission failure')
+  },
+  async foregroundReadOnly({ db, sync, net, win }) {
+    net.notes = [note(1), note(2)]
+    const show = visibility(win)
+    sync.startSync()
+    await sync.pull()
+    await tick()
+    let reads = 0
+    let changes = 0
+    const original = win.fetch
+    win.fetch = (url, init) => {
+      if (String(url).includes('/atoms?')) reads++
+      return original(url, init)
+    }
+    win.addEventListener('aether:mirror-updated', () => changes++)
+    const pending = await db.queueAtom(sample)
+    const [row] = await db.listMutations()
+    await db.transition(row, 'verify')
+    await db.deferDelivery(row, 50000)
+    const [saved] = await db.listMutations()
+    show('hidden')
+    net.notes = [note(2), note(3)]
+    await tick()
+    check(!reads, 'hidden page fetched data')
+    show('visible')
+    show('visible')
+    await eventually(() => changes > 0, 'returning to the app did not refresh')
+    const ids = (await db.getAllAtoms()).map(n => n.id)
+    check(reads === 1 && changes === 1 && ids.length === 2 && ids.includes(pending.id) && ids.includes(2),
+      'stale, duplicate or unconfirmed data after foreground read')
+    check(!net.posts.length && !net.lookups && !net.otherWrites &&
+      JSON.stringify((await db.listMutations())[0]) === JSON.stringify(saved), 'foreground event changed the pending intent')
+  },
+  async returnDuringSnapshot({ db, sync, net, win }) {
+    const show = visibility(win)
+    net.notes = [note(1)]
+    sync.startSync()
+    await sync.pull()
+    await tick()
+    const fetch = win.fetch
+    let release
+    let reads = 0
+    let active = 0
+    let peak = 0
+    const hold = new Promise(resolve => { release = resolve })
+    win.fetch = async (url, options) => {
+      if (!String(url).includes('/atoms?')) return fetch(url, options)
+      reads++
+      peak = Math.max(peak, ++active)
+      try {
+        const first = await fetch(url, options)
+        if (reads === 1) await hold
+        return first
+      } finally { active-- }
+    }
+    show('hidden'); show('visible')
+    await eventually(() => reads === 1, 'first resume was not read')
+    net.notes = [note(2)]
+    for (let i = 0; i < 4; i++) { show('hidden'); show('visible') }
+    await new Promise(resolve => setTimeout(resolve, 210))
+    check(reads === 1, 'parallel resume reads')
+    release()
+    await eventually(async () => (await db.getAllAtoms())[0]?.id === 2, 'new return swallowed during an older snapshot')
+    await new Promise(resolve => setTimeout(resolve, 210))
+    check(reads === 2 && peak === 1, 'expected one trailing read, with no overlap')
+    check(!net.posts.length && !net.otherWrites, 'resuming unexpectedly wrote data')
+  },
+  async foregroundNoChange({ sync, db, net, win }) {
+    const show = visibility(win)
+    net.notes = [note(3), note(1)]
+    net.edges = [{ id: 2, sourceAtomId: 3, targetAtomId: 1, sourceText: 'a', targetText: 'b',
+      status: 'PENDING', similarity: 0.9 }]
+    sync.startSync()
+    await sync.pull()
+    await tick()
+    let changes = 0
+    win.addEventListener('aether:mirror-updated', () => changes++)
+    const time = (await db.getMirror()).lastSyncAt
+    show('hidden'); show('visible')
+    await eventually(async () => (await db.getMirror()).lastSyncAt > time, 'no foreground confirmation')
+    await tick()
+    check(changes === 0, 'unchanged mirror reset the active view')
+    show('hidden')
+    net.edges[0].status = 'CONFIRMED'
+    show('visible')
+    await eventually(() => changes === 1, 'edge-only change was ignored')
+    check((await db.getAllConnections())[0].status === 'CONFIRMED', 'edge missing')
+    show('hidden')
+    net.notes[0] = { ...note(3), version: 1, contentText: 'remote edit' }
+    show('visible')
+    await eventually(() => changes === 2, 'edit with the same id was ignored')
+    check((await db.getAllAtoms())[0].contentText === 'remote edit', 'stale text after resume')
+  },
+  async foregroundStopsOnChange({ sync, db, net, win }) {
+    const show = visibility(win)
+    net.notes = [note(1)]
+    sync.startSync()
+    await sync.pull()
+    await tick()
+    const version = (await db.getMirror()).revision
+    let reads = 0
+    const original = win.fetch
+    win.fetch = (url, init) => { reads++; return original(url, init) }
+    show('hidden')
+    Object.defineProperty(win.navigator, 'onLine', { configurable: true, value: false })
+    show('visible')
+    await new Promise(resolve => setTimeout(resolve, 300))
+    check(!reads && (await db.getMirror()).revision === version, 'attempted an offline mirror read')
+    show('hidden')
+    Object.defineProperty(win.navigator, 'onLine', { configurable: true, value: true })
+    net.epoch = '2'
+    show('visible')
+    await eventually(async () => (await db.getMirror()).changed, 'missed a library change on resume')
+    check(!(await db.getAllAtoms()).length && !net.posts.length, 'changed library retained old data')
+  },
+  async deleteReceiptSurvivesRestart({ api, db, net, sync, win, reopen }) {
+    net.notes = [note(2), note(3)]
+    const server = deletingServer(net, win)
+    await sync.pull()
+    server.mode = 'lost'
+    const [result] = await Promise.allSettled([api.deleteAtom(2, 0)])
+    check(result.status === 'rejected' && server.sends.length === 1 && !!server.sends[0].key, 'keyed delete not dispatched')
+    const [pending] = await db.listDeletions()
+    check(pending.id === 2 && pending.operationId === server.sends[0].key && pending.version === 0 &&
+      !JSON.stringify(pending).includes('contentText') && !(await db.listMutations()).length, 'missing or unsafe delete intent')
+    check((await db.getAllAtoms()).map(a => a.id).join() === '3', 'deleted content visible after lost reply')
+    const other = await reopen()
+    const remote = deletingServer(net, other.win)
+    remote.records = server.records
+    net.online = true
+    await other.sync.pull()
+    check(!(await other.db.listDeletions()).length && !remote.sends.length && remote.queries[0] === pending.operationId,
+      'restart reissued DELETE or forgot to query original key')
+    check((await other.db.getAllAtoms()).length === 1, 'wrong mirror after confirmation')
+  },
+  async deleteReceiptCannotBeForgedByWrongShape({ api, db, net, sync, win }) {
+    net.notes = [note(2)]
+    const server = deletingServer(net, win)
+    await sync.pull()
+    server.delta = { kind: 'CREATE' }
+    const [result] = await Promise.allSettled([api.deleteAtom(2, 0)])
+    check(result.status === 'rejected' && (await db.listDeletions()).length === 1, 'unrelated receipt accepted')
+    for (const fields of [{ kind: 'CREATE' }, { operationId: crypto.randomUUID() }, { libraryId: crypto.randomUUID() },
+      { epoch: '2' }, { visible: true }, { resourceId: 3 }, { appliedVersion: 0 }, { appliedAt: 'invalid' }]) {
+      server.delta = fields
+      await sync.pull()
+      check((await db.listDeletions()).length === 1 && server.sends.length === 1, 'mismatched deletion receipt consumed')
+    }
+    server.delta = {}
+    await sync.pull()
+    check(!(await db.listDeletions()).length && server.sends.length === 1, 'matching receipt did not resolve deletion')
+  },
+  async deleteIntentDoesNotRetryOrCrossLibraries({ api, db, net, sync, win }) {
+    net.notes = [note(2)]
+    const server = deletingServer(net, win)
+    await sync.pull()
+    server.mode = 'before'
+    const attempts = await Promise.allSettled([api.deleteAtom(2, 0), api.deleteAtom(2, 0)])
+    check(attempts.every(a => a.status === 'rejected') && server.sends.length === 1, 'duplicate delete while unresolved')
+    await sync.pull()
+    await sync.refreshCatalogue()
+    await sync.flush()
+    const [pending] = await db.listDeletions()
+    check(!!pending && server.sends.length === 1 && net.notes.length === 1 && server.queries.length > 0,
+      'missing receipt caused replay or intent loss')
+    const lookedUp = server.queries.length
+    net.epoch = '2'
+    await sync.pull()
+    const [wrong] = await Promise.allSettled([sync.retryDeletion(pending)])
+    check(wrong.status === 'rejected' && server.sends.length === 1 && server.queries.length === lookedUp, 'delete crossed epoch')
+    net.epoch = '1'
+    server.support = false
+    const [downgrade] = await Promise.allSettled([sync.retryDeletion(pending)])
+    check(downgrade.status === 'rejected' && server.sends.length === 1, 'unkeyed fallback after downgrade')
+    server.support = true
+    server.mode = 'ok'
+    await sync.retryDeletion(pending)
+    check(server.sends.length === 2 && server.sends[1].key === server.sends[0].key &&
+      !net.notes.length && !(await db.listDeletions()).length, 'explicit same-key retry failed')
+    await Promise.allSettled([sync.retryDeletion(pending)])
+    check(server.sends.length === 2, 'stale dialog could issue a fresh delete')
+  },
+  async deleteConflictAndStorageAbortAreSafe({ api, db, net, sync, win }) {
+    net.notes = [{ ...note(2), version: 1 }]
+    const server = deletingServer(net, win)
+    await sync.pull()
+    const [failed] = await Promise.allSettled([api.deleteAtom(2, 0)])
+    check(failed.reason?.code === 41200 && !(await db.listDeletions()).length && net.notes.length === 1, 'conflict left a retry')
+    await sync.pull()
+    const put = win.IDBObjectStore.prototype.put
+    win.IDBObjectStore.prototype.put = function (...args) {
+      const request = put.apply(this, args)
+      if (this.name === 'meta' && args[0]?.value?.operationId) this.transaction.abort()
+      return request
+    }
+    const [aborted] = await Promise.allSettled([api.deleteAtom(2, 1)])
+    check(aborted.status === 'rejected' && server.sends.length === 1 && net.notes.length === 1 &&
+      (await db.getAllAtoms()).length === 1, 'DELETE sent before local intent commit')
+  },
+  async deleteIntentCanBeDismissedWithoutReplay({ api, db, net, sync, win }) {
+    net.notes = [note(1)]
+    const server = deletingServer(net, win)
+    await sync.pull()
+    server.mode = 'before'
+    await Promise.allSettled([api.deleteAtom(1, 0)])
+    const [pending] = await db.listDeletions()
+    server.mode = 'ok'
+    await sync.dismissDeletion(pending)
+    check(server.sends.length === 1 && !(await db.listDeletions()).length && (await db.getAllAtoms()).length === 1,
+      'stop tracking must only re-read the actual catalogue')
+  },
+  async manualConnectionChecksBothEndpoints({ api, net, sync, db, win }) {
+    net.notes = [note(1), note(2), note(3)]
+    await sync.pull()
+    const fetch = win.fetch
+    let calls = 0
+    const good = { id: 4, sourceAtomId: 1, targetAtomId: 2, sourceText: 'first', targetText: 'second',
+      similarity: 1, status: 'CONFIRMED', origin: 'MANUAL', createdAt: note(1).createdAt }
+    let reply = good
+    win.fetch = async (url, opts) => {
+      if (opts?.method !== 'POST') return fetch(url, opts)
+      calls++
+      return response(reply)
+    }
+    const blocked = await Promise.allSettled([api.connectAtoms(1, 1), api.connectAtoms(-1, 2), api.connectAtoms(1, 0)])
+    check(blocked.every(a => a.status === 'rejected') && !calls, 'invalid pair sent to server')
+    for (const invalid of [{ sourceAtomId: 3 }, { targetAtomId: 3 }, { id: -7 }, { status: 'PENDING' },
+      { origin: 'AUTO' }, { sourceText: null }, { similarity: null }]) {
+      reply = { ...good, ...invalid }
+      const [attempt] = await Promise.allSettled([api.connectAtoms(2, 1)])
+      check(attempt.status === 'rejected' && !(await db.getAllConnections()).length, 'unrelated or malformed edge cached')
+    }
+    reply = good
+    check((await api.connectAtoms(2, 1)).id === 4 && (await db.getAllConnections()).length === 1, 'normalized pair rejected')
+  },
+  async connectionStatusChecksReply({ api, net, sync, db, win }) {
+    net.notes = [note(1), note(2)]
+    const edge = { id: 5, sourceAtomId: 1, targetAtomId: 2, sourceText: 'first', targetText: 'second',
+      similarity: 0.8, status: 'PENDING', createdAt: note(1).createdAt }
+    net.edges = [edge]
+    await sync.pull()
+    const fetch = win.fetch
+    let reply = edge
+    win.fetch = async (url, opts) => opts?.method === 'PATCH' ? response(reply) : fetch(url, opts)
+    for (const patch of [{ id: 7, status: 'CONFIRMED' }, { status: 'IGNORED' }]) {
+      reply = { ...edge, ...patch }
+      const [attempt] = await Promise.allSettled([api.updateConnectionStatus(5, 'CONFIRMED')])
+      check(attempt.status === 'rejected' && (await db.getAllConnections()).length === 1 &&
+        (await db.getAllConnections())[0].status === 'PENDING', 'wrong patch reply cached')
+    }
+    reply = { ...edge, status: 'CONFIRMED' }
+    await api.updateConnectionStatus(5, 'CONFIRMED')
+    check((await db.getAllConnections())[0].status === 'CONFIRMED', 'valid status change lost')
+  },
+  async catalogueRefreshSurvivesDisconnect({ sync, db, net, api, win }) {
+    net.notes = Array.from({ length: 103 }, (_, index) => note(index + 1))
+    net.edges = [{ id: 8, sourceAtomId: 1, targetAtomId: 103, sourceText: 'a', targetText: 'b',
+      status: 'CONFIRMED', similarity: 0.9 }]
+    await sync.pull()
+    const before = await db.getMirror()
+    net.notes.pop()
+    net.edges = []
+    let changes = 0
+    win.addEventListener('aether:mirror-updated', () => changes++)
+    const result = await sync.refreshCatalogue()
+    check(result === 'updated' && changes === 1, 'refresh did not confirm one committed mirror')
+    net.online = false
+    const last = await api.listAtoms({ page: 2, size: 50 })
+    check(last.totalElements === 102 && last.content.length === 2, 'offline page still includes a deleted note')
+    check(!(await db.getAllConnections()).length, 'offline graph still includes a deleted endpoint')
+    check((await db.getMirror()).revision > before.revision, 'mirror was not replaced')
+  },
+  async catalogueFailureIsExplicit({ sync, db, net }) {
+    net.notes = [note(1)]
+    await sync.pull()
+    const before = await db.getMirror()
+    net.notes = [note(2)]
+    net.broken = true
+    check(await sync.refreshCatalogue() === 'error', 'failed edge fetch reported a successful refresh')
+    check((await db.getAllAtoms()).map(row => row.id).join() === '1', 'partial read replaced the last snapshot')
+    check((await db.getMirror()).revision === before.revision, 'failed read advanced the snapshot')
+    net.online = false
+    check(await sync.refreshCatalogue() === 'offline', 'network failure hid the old snapshot')
+    net.online = true
+    net.epoch = '2'
+    check(await sync.refreshCatalogue() === 'changed' && !(await db.getAllAtoms()).length, 'refresh crossed library epochs')
+  },
+  async catalogueRefreshLeavesUncertainDraftAlone({ sync, db, net }) {
+    net.notes = [note(1), note(2)]
+    await sync.pull()
+    const old = await db.getMirror()
+    const queued = await db.queueAtom(sample)
+    const [row] = await db.listMutations()
+    await db.transition(row, 'verify')
+    net.notes = [note(1), note(3)]
+    const first = sync.refreshCatalogue()
+    const second = sync.refreshCatalogue()
+    const outcomes = await Promise.all([first, second])
+    check(outcomes.every(result => result === 'pending'), 'unverified data marked as fully synced')
+    check(net.posts.length === 0 && net.lookups === 0, 'a read forced redelivery')
+    const cached = await db.getAllAtoms()
+    check(cached.length === 2 && cached.some(a => a.id === queued.id) && cached.some(a => a.id === 1),
+      'refresh lost a draft or included an unconfirmed remote copy')
+    check((await db.getMirror()).lastSyncAt === old.lastSyncAt && (await db.listMutations()).length === 1,
+      'uncertain create changed sync time or disappeared')
+  },
+  async exactSelection({ api, sync, net }) {
+    const prefix = 's'.repeat(40)
+    net.notes = [{ ...note(1), contentText: prefix + 'first' }, { ...note(2), contentText: prefix + 'second' }]
+    await sync.pull()
+    check((await api.selectedAtom(2)).contentText === prefix + 'second', 'prefix used instead of id')
+    net.online = false
+    check((await api.selectedAtom(1)).contentText === prefix + 'first', 'scoped selection lost offline')
+    net.online = true
+    net.notes.pop()
+    await api.selectedAtom(2).then(() => { throw new Error('stale selection resurrected') }, () => {})
+    net.epoch = '2'
+    await sync.pull()
+    await api.selectedAtom(1).then(() => { throw new Error('selection crossed libraries') }, () => {})
+  },
+  async observedRemovalSurvivesOffline({ api, db, sync, net, win }) {
+    net.notes = [note(1), note(2)]
+    net.edges = [{ id: 7, sourceAtomId: 1, targetAtomId: 2, sourceText: sample.contentText, targetText: sample.contentText,
+      similarity: 0.8, status: 'CONFIRMED' }]
+    await sync.pull()
+    const base = await db.getMirror()
+    const previous = [...net.notes]
+    const edges = [...net.edges]
+    net.notes.pop()
+    net.edges = []
+    let changes = 0
+    win.addEventListener('aether:mirror-updated', () => changes++)
+    for (let i = 0; i < 2; i++) {
+      await api.selectedAtom(2).then(() => { throw new Error('server confirmed missing entry still visible') }, () => {})
+    }
+    net.online = false
+    check((await api.listAtoms({ page: 0, size: 10 })).content.map(n => n.id).join() === '1', 'deleted atom returned offline')
+    check(!(await api.listConnections({ page: 0, size: 10 })).content.length, 'removed endpoint retained offline')
+    check(!await db.replaceMirror(base, previous, edges), 'stale pull resurrected removed atom')
+    check(changes === 1, 'removal did not invalidate exactly once')
+  },
+  async uncertainCreateIsNotDuplicated({ db, sync, net, win, api }) {
+    await sync.pull()
+    const send = win.fetch
+    win.fetch = async (url, options) => {
+      if (String(url).includes('/operations/')) return response(null, 503, 50000)
+      const delivered = await send(url, options)
+      return options?.method === 'POST' ? response(null, 503, 50000) : delivered
+    }
+    const original = await db.queueAtom(sample)
+    await sync.flush()
+    check(net.notes.length === 1 && (await db.listMutations()).length === 1, 'fixture requires an ambiguous commit')
+    const list = await api.listAtoms({ page: 0, size: 10 })
+    check(list.totalElements === 1 && list.content[0].id === original.id, 'unverified create visible twice')
+    win.fetch = send
+    await sync.pull()
+    check(await db.resolveAtomId(original.id) === 100 && net.posts.length === 1, 'verification did not keep the same identity')
+  },
+  async staleDelete({ api, sync, net }) {
+    net.notes = [note(6)]
+    await sync.pull()
+    const shown = (await api.listAtoms({ page: 0, size: 10 })).content[0]
+    net.notes = [{ ...note(6), contentText: 'modified elsewhere', version: 1 }]
+    await api.deleteAtom(shown.id, shown.version).then(
+      () => { throw new Error('stale deletion succeeded') },
+      error => check(error.status === 412 && error.code === 41200, 'missing version conflict'),
+    )
+    check(net.otherWrites === 1 && net.expectedVersion === '0' && net.notes.length === 1, 'stale deletion retried or lost version')
+    const newer = (await api.listAtoms({ page: 0, size: 10 })).content[0]
+    check(newer.version === 1 && newer.contentText === 'modified elsewhere', 'fresh read did not surface the edit')
+    await api.deleteAtom(newer.id, newer.version)
+    check(net.otherWrites === 2 && net.expectedVersion === '1' && !net.notes.length, 'fresh deletion failed')
+  },
+  async unsupportedDelete({ api, db, sync, net }) {
+    net.notes = [note(1)]
+    await sync.pull()
+    for (const version of [undefined, null, -1, 0.1, '0', NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      await api.deleteAtom(1, version).then(() => { throw new Error('invalid version accepted') }, () => {})
+    }
+    net.createOnly = true
+    await api.deleteAtom(1, 0).then(() => { throw new Error('unchecked legacy delete sent') }, () => {})
+    check(!net.otherWrites && (await db.getAllAtoms()).length === 1, 'delete without version support touched local or remote data')
+  },
+  async acrossWindows({ api, sync, net, reopen }) {
+    net.notes = [note(1), note(2)]
+    await sync.pull()
+    const other = await reopen()
+    other.sync.startSync()
+    await other.sync.pull()
+    await tick()
+    let changes = 0
+    other.win.addEventListener('aether:mirror-updated', () => changes++)
+    await api.deleteAtom(1, 0)
+    for (let i = 0; !changes && i < 30; i++) await tick()
+    check(changes > 0, 'delete did not invalidate the other window')
+    net.online = false
+    const local = await other.api.listAtoms({ page: 0, size: 20 })
+    check(local.content.length === 1 && local.content[0].id === 2, 'deleted text reappeared in other window')
+  },
+  async lostDelete({ api, sync, net, win }) {
+    net.notes = [note(1)]
+    await sync.pull()
+    let changes = 0
+    win.addEventListener('aether:mirror-updated', () => changes++)
+    const send = win.fetch
+    win.fetch = async (url, init) => {
+      const res = await send(url, init)
+      if (init?.method === 'DELETE') { net.online = false; throw new win.TypeError('reply lost') }
+      return res
+    }
+    await api.deleteAtom(1, 0).then(() => { throw new Error('unknown deletion reported as confirmed') }, () => {})
+    check(changes > 0 && net.otherWrites === 1, 'uncertain delete left stale UI')
+    const snapshot = await api.listAtoms({page: 0, size: 20})
+    check(snapshot.content.length === 0, 'uncertain deletion kept deleted text offline')
+  },
+  async mismatchedCreation({ api, db, sync, net, win }) {
+    await sync.pull()
+    const send = win.fetch
+    win.fetch = async (url, init) => {
+      // Keep the receipt unavailable until the first assertion, including on a queued second pass.
+      if (String(url).includes('/operations/')) return response(null, 503, 50000)
+      const res = await send(url, init)
+      if (init?.method === 'POST') return response({ ...note(99), contentText: 'different response' }, 201)
+      return res
+    }
+    const local = await api.createAtom(sample)
+    await sync.flush()
+    check((await db.listMutations())[0]?.state === 'verify', 'unrelated server record acknowledged')
+    check(await db.resolveAtomId(local.id) === null, 'invalid server ID persisted')
+    win.fetch = send
+    await sync.pull()
+    check(await db.resolveAtomId(local.id) === 100 && net.posts.length === 1, 'receipt did not recover original')
+  },
+  async foreignReceipt({ db, sync, net, win }) {
+    await sync.pull()
+    const draft = await db.queueAtom(sample)
+    const [row] = await db.listMutations()
+    await db.transition(row, 'verify')
+    const send = win.fetch
+    for (const delta of [{ kind: 'DELETE' }, { operationId: crypto.randomUUID() }, { epoch: '2' }, { libraryId: crypto.randomUUID() },
+      { appliedVersion: -1 }, { appliedAt: 'invalid' }, { resourceId: 0 }, { visible: null }]) {
+      win.fetch = (url, init) => String(url).includes('/operations/')
+        ? response({ operationId: row.operationId, libraryId, epoch: net.epoch, appliedAt: note(8).createdAt,
+            appliedVersion: 0, resourceId: 8, visible: false, ...delta })
+        : send(url, init)
+      await sync.pull()
+      check((await db.listMutations())[0]?.state === 'verify', 'unrelated deletion discarded the original')
+      check(await db.resolveAtomId(draft.id) === null && !net.posts.length, 'verified the wrong resource')
+    }
+    win.fetch = send
+    net.receipts.set(row.operationId, 8)
+    await sync.pull()
+    check(await db.resolveAtomId(draft.id) === 8 && !net.posts.length, 'valid tombstone not accepted')
+  },
+  async malformedReceiptDoesNotBlock({ db, sync, net, win }) {
+    await sync.pull()
+    const local = await db.queueAtom(sample)
+    const [row] = await db.listMutations()
+    await db.transition(row, 'verify')
+    const send = win.fetch
+    win.fetch = (url, init) => String(url).includes('/operations/')
+      ? new win.Response('incomplete response', { status: 200 }) : send(url, init)
+    const newer = await db.queueAtom({ ...sample, contentText: 'independent draft' })
+    await sync.flush()
+    const rows = await db.listMutations()
+    check(rows.length === 1 && rows[0].id === row.id && rows[0].nextAttemptAt > Date.now(), 'receipt did not back off')
+    check(await db.resolveAtomId(local.id) === null && await db.resolveAtomId(newer.id) === 100, 'other draft blocked')
+    check(net.posts.length === 1 && net.notes[0].contentText === 'independent draft', 'unexpected write')
+    win.fetch = send
+    await sync.pull()
+    check(net.posts.length === 2 && net.posts[1].key === row.operationId && !(await db.listMutations()).length,
+      'confirmed absence should retry the original operation once')
+  },
+  async queueRespectsRetryAfterAcrossTabs({ db, sync, net, win, reopen }) {
+    await sync.pull()
+    for (let i = 0; i < 4; i++) await db.queueAtom({ ...sample, contentText: 'queued ' + i })
+    const requests = []
+    const original = win.fetch
+    win.fetch = async (url, options) => {
+      if (options?.method === 'POST') {
+        requests.push(new Headers(options.headers).get('Idempotency-Key'))
+        return new win.Response('slow down', { status: 429, headers: { 'Retry-After': '120' } })
+      }
+      return original(url, options)
+    }
+    const start = Date.now()
+    await sync.flush()
+    const pending = await db.listMutations()
+    check(requests.length === 1 && pending.length === 4, 'continued draining after 429')
+    check(pending[0].state === 'verify' && pending[0].nextAttemptAt >= start + 120000 &&
+      pending[0].nextAttemptAt <= Date.now() + 120000 && pending.slice(1).every(row => row.state === 'ready'),
+      'missing server delay or unsent drafts marked attempted')
+    const peer = await reopen()
+    await peer.db.queueAtom({ ...sample, contentText: 'created during backoff' })
+    await peer.sync.notifyQueued()
+    await peer.sync.pull()
+    await sync.flush()
+    check(requests.length === 1 && !net.posts.length && !net.lookups, 'another tab or recheck bypassed the cooldown')
+    peer.win.Date.now = () => start + 125000
+    await peer.sync.flush()
+    check(net.lookups === 1 && net.posts.length === 5 && net.posts[0].key === requests[0] &&
+      !(await db.listMutations()).length, 'retry did not verify before resending the original key')
+  },
+  async throttleOnReceiptLookup({ sync, db, net, win }) {
+    await sync.pull()
+    await db.queueAtom({ ...sample, contentText: 'already sent' })
+    const [first] = await db.listMutations()
+    await db.transition(first, 'verify')
+    await db.queueAtom(sample)
+    const deadline = new Date(Date.now() + 180000).toUTCString()
+    const original = win.fetch
+    let reads = 0
+    win.fetch = async (url, options) => {
+      if (String(url).includes('/operations/')) {
+        reads++
+        return new win.Response('delayed', { status: 503, headers: { 'Retry-After': deadline } })
+      }
+      return original(url, options)
+    }
+    await sync.flush()
+    await sync.flush()
+    const rows = await db.listMutations()
+    check(rows[0].nextAttemptAt === Date.parse(deadline) && reads === 1 && !net.posts.length && rows.length === 2,
+      'HTTP-date receipt cooldown was lost or later note escaped')
+  },
+  async invalidThrottleHintFallsBack({ sync, db, win, net }) {
+    await sync.pull()
+    await db.queueAtom(sample)
+    await db.queueAtom({ ...sample, contentText: 'untouched' })
+    const original = win.fetch
+    let posts = 0
+    win.fetch = async (url, options) => {
+      if (options?.method === 'POST') {
+        posts++
+        return new win.Response('', { status: 429, headers: { 'Retry-After': '1e9' } })
+      }
+      return original(url, options)
+    }
+    const start = Date.now()
+    await sync.flush()
+    const [item] = await db.listMutations()
+    check(posts === 1 && item.nextAttemptAt >= start + 5000 && item.nextAttemptAt <= Date.now() + 5000 &&
+      net.notes.length === 0, 'malformed Retry-After was treated as a date, infinity or no limit')
+  },
+  async desktopCooldownBound({ sync, db, win }) {
+    await sync.pull()
+    await db.queueAtom(sample)
+    await db.queueAtom({ ...sample, contentText: 'later' })
+    let posts = 0
+    win.aether = { invokeBackend: async command => {
+      if (command.action === 'capabilities') return { status: 200, body: { code: 0, data: {
+        libraryId, epoch: '1', protocolVersion: 1, features: ['atom-create-v1'],
+      } } }
+      if (command.action === 'createAtom') posts++
+      return { status: 429, body: { code: 429 }, retryAfter: '99999999999999999999' }
+    } }
+    const start = Date.now()
+    await sync.flush()
+    const [item] = await db.listMutations()
+    check(posts === 1 && item.nextAttemptAt >= start + 86400000 && item.nextAttemptAt <= Date.now() + 86400000,
+      'unbounded or dropped desktop cooldown')
+  },
+  async proxyBackoff({ api, db, sync, net, win }) {
+    await sync.pull()
+    const send = win.fetch
+    let failed = false
+    win.fetch = async (url, init) => {
+      if (!failed && init?.method === 'POST') {
+        failed = true
+        return new win.Response('temporarily unavailable', { status: 503 })
+      }
+      return send(url, init)
+    }
+    await api.createAtom(sample)
+    await api.createAtom({ ...sample, contentText: 'second independent note' })
+    await sync.flush()
+    const rows = await db.listMutations()
+    check(rows.length === 1 && rows[0].state === 'verify' && rows[0].nextAttemptAt > Date.now(), 'proxy error not deferred')
+    check(net.notes.length === 1 && net.notes[0].contentText === 'second independent note', 'first failure blocked later draft')
+  },
+  async boundedGraph({ api, net, win }) {
+    net.notes = Array.from({ length: 425 }, (_, i) => note(i + 1))
+    let active = 0
+    let peak = 0
+    const send = win.fetch
+    win.fetch = async (...args) => {
+      active++
+      peak = Math.max(peak, active)
+      try { await tick(); return await send(...args) } finally { active-- }
+    }
+    const { atoms } = await api.loadGraph(() => true)
+    check(atoms.length === 425 && peak <= 2, 'graph page fan-out or partial data')
+    let reads = 0
+    win.fetch = async (...args) => { reads++; return send(...args) }
+    await api.loadGraph(() => reads < 2).then(() => { throw new Error('superseded graph returned data') }, () => {})
+    check(reads <= 2, 'superseded graph continued fetching')
+  },
+  async desktopDispatch({ api, sync, win, db, net }) {
+    const calls = []
+    const scope = { libraryId, epoch: '1' }
+    const notes = []
+    win.aether = { invokeBackend: async msg => {
+      calls.push(msg)
+      const ok = data => ({ status: 200, body: { code: 0, data } })
+      switch (msg.action) {
+        case 'ping': return ok({ status: 'ok' })
+        case 'capabilities': return ok({ ...scope, protocolVersion: 1, features: ['atom-create-v1'] })
+        case 'atoms': return ok(page(notes))
+        case 'connections': return ok(page([]))
+        case 'createAtom':
+          notes.push({ ...note(42), ...msg.draft })
+          return { offline: true }
+        case 'receipt': return ok({ ...scope, operationId: msg.operationId, visible: true, resourceId: 42,
+          appliedVersion: 0, appliedAt: note(42).createdAt })
+        case 'atom': return ok(notes[0])
+        case 'search': return { ...ok([]), searchMode: 'text' }
+        default: throw new Error('unexpected action')
+      }
+    } }
+    await sync.pull()
+    await api.createAtom(sample)
+    await sync.flush()
+    await sync.pull()
+    let textOnly = false
+    await api.searchAtoms('synthetic', 8, flag => { textOnly = flag })
+    const create = calls.find(c => c.action === 'createAtom')
+    const receipt = calls.find(c => c.action === 'receipt')
+    check(create && create.operationId === receipt?.operationId && create.scope.libraryId === scope.libraryId &&
+      create.draft.contentText === sample.contentText, 'desktop request lost scope, text or operation ID')
+    check(textOnly && !net.posts.length && !(await db.listMutations()).length, 'desktop did not use the named IPC operation')
+  },
+  async initialPullFailure({ api, db, net, sync }) {
+    net.broken = true
+    await sync.pull()
+    await api.createAtom(sample)
+    await sync.flush()
+    check(net.posts.length === 1 && !(await db.listMutations()).length, 'new create was not acknowledged')
+    check((await db.getAllAtoms()).map(n => n.id).join() === '100', 'acknowledgement hidden by interrupted first pull')
+    check(!(await db.getMirror()).lastSyncAt, 'partial list marked complete')
+    net.online = false
+    check((await api.listAtoms({ page: 0, size: 10 })).totalElements === 1, 'offline read lost acknowledged note')
+  },
+  async pendingOnEmptyCache({ api, db, net, sync }) {
+    net.notes = [note(1)]
+    net.broken = true
+    await sync.pull()
+    const local = await db.queueAtom({ ...sample, contentText: 'also queued' })
+    const page = await api.listAtoms({ page: 0, size: 10 })
+    check(page.totalElements === 2 && page.content.some(n => n.id === local.id) &&
+      page.content.some(n => n.id === 1), 'waiting draft hid server list')
+  },
+  async lateMirror({ api, db, sync, net }) {
+    net.notes = [note(1), note(2)]
+    await sync.pull()
+    const base = await db.getMirror()
+    const old = [...net.notes]
+    await api.deleteAtom(1, 0)
+    check(!await db.replaceMirror(base, old, []), 'old mirror overwrote deletion')
+    check((await db.getAllAtoms()).map(a => a.id).join() === '2', 'deleted atom reappeared')
+  },
+  async blockedStorageRead({ api, win, net }) {
+    net.notes = [note(5)]
+    win.indexedDB.open = () => { throw new win.DOMException('storage disabled', 'SecurityError') }
+    const page = await api.listAtoms({ page: 0, size: 10 })
+    check(page.content[0]?.id === 5, 'online reading requires storage')
+    const saves = await Promise.allSettled([api.createAtom(sample)])
+    check(saves[0].status === 'rejected' && !net.posts.length, 'unguarded create despite absent storage')
+  },
+  async changedSearch({ api, sync, net }) {
+    await sync.pull()
+    net.epoch = '2'
+    await sync.pull()
+    let failed = false
+    try { await api.searchAtoms('no cross-library query') } catch { failed = true }
+    check(failed && net.searches === 0, 'query sent to changed library')
+  },
+  async unicodeBoundary({ api, sync, net }) {
+    await sync.pull()
+    const ok = '🌱'.repeat(5000)
+    await api.createAtom({ ...sample, contentText: ok })
+    await sync.flush()
+    let failed = false
+    try { await api.createAtom({ ...sample, contentText: ok + '1' }) } catch { failed = true }
+    check(failed && net.posts.length === 1 && net.posts[0].body.contentText === ok, 'incorrect UTF-16 boundary')
+  },
+  async blockedIndependent({ api, sync, net, db, win }) {
+    await sync.pull()
+    const fetch = win.fetch
+    let failures = 0
+    win.fetch = async (url, init) => {
+      if (init?.method === 'POST' && JSON.parse(init.body).contentText === 'first') {
+        failures++
+        return response(null, 503, 50000)
+      }
+      return fetch(url, init)
+    }
+    await db.queueAtom({ ...sample, contentText: 'first' })
+    await db.queueAtom({ ...sample, contentText: 'second' })
+    await sync.flush()
+    await sync.flush()
+    const pending = await db.listMutations()
+    check(net.notes.length === 1 && net.notes[0].contentText === 'second', 'unrelated note blocked by transient error')
+    check(failures === 1 && pending.length === 1 && pending[0].nextAttemptAt > Date.now(), 'transient errors retry without backoff')
+    win.fetch = fetch
+    await sync.pull()
+    check(net.notes.length === 2 && !(await db.listMutations()).length, 'explicit retry did not bypass delay')
+  },
+  async abort({ api, db, sync, net, win }) {
+    await sync.pull()
+    net.online = false
+    const { IDBObjectStore } = win
+    let interrupted = false
+    const add = IDBObjectStore.prototype.add
+    IDBObjectStore.prototype.add = function (...args) {
+      const req = add.apply(this, args)
+      if (this.name === 'outbox') { interrupted = true; this.transaction.abort() }
+      return req
+    }
+    let failed = false
+    try { await api.createAtom(sample) } catch { failed = true }
+    finally { IDBObjectStore.prototype.add = add }
+    check(interrupted && failed && !(await db.listMutations()).length && !(await db.getAllAtoms()).length, 'aborted transaction left data')
+  },
+  async lostReply({ api, db, sync, net, reopen }) {
+    await sync.pull()
+    net.lose = true
+    const local = await api.createAtom(sample)
+    await sync.flush()
+    const [row] = await db.listMutations()
+    check(local.id < 0 && row.payload.tempId === local.id && row.state === 'verify', 'intent not durable before acknowledgement')
+    check(net.posts.length === 1 && net.posts[0].key === row.operationId && net.posts[0].libraryId === libraryId
+      && net.posts[0].epoch === '1' && net.posts[0].body.contentText === sample.contentText, 'unstable key, identity or text')
+    net.lose = false
+    net.online = true
+    const next = await reopen()
+    await Promise.all([next.sync.flush(), next.sync.flush(), next.sync.flush()])
+    check(net.notes.length === 1 && net.lookups >= 1 && !(await next.db.listMutations()).length, 'reopen did not resolve receipt')
+    check((await next.db.getAllAtoms()).map(a => a.id).join() === '100', 'stale temporary row')
+    check((await next.db.resolveAtomId(local.id)) === 100, 'lost durable mapping')
+  },
+  async localAckAborted({ api, db, sync, net, win, reopen }) {
+    await sync.pull()
+    const proto = win.IDBObjectStore.prototype
+    const erase = proto.delete
+    let interrupted = false
+    proto.delete = function (key) {
+      const result = erase.call(this, key)
+      if (this.name === 'outbox') { interrupted = true; this.transaction.abort() }
+      return result
+    }
+    const atom = await api.createAtom(sample)
+    await sync.flush()
+    proto.delete = erase
+    check(interrupted && net.notes.length === 1 && (await db.listMutations())[0]?.state === 'verify', 'missing intent after local abort')
+    check((await db.resolveAtomId(atom.id)) === null && (await db.getAllAtoms())[0]?.id === atom.id, 'partially committed mapping')
+    const next = await reopen()
+    await next.sync.flush()
+    check(net.posts.length === 1 && net.lookups && !(await next.db.listMutations()).length, 'receipt did not resolve interrupted ack')
+  },
+  async deletedBeforeRetry({ api, db, sync, net }) {
+    await sync.pull()
+    net.lose = true
+    const atom = await api.createAtom(sample)
+    await sync.flush()
+    net.notes.length = 0
+    net.online = true
+    net.lose = false
+    await sync.flush()
+    check(net.posts.length === 1 && !(await db.listMutations()).length && !(await db.getAllAtoms()).length, 'deleted note republished')
+    check((await db.resolveAtomId(atom.id)) === 100, 'deleted receipt identity missing')
+  },
+  async retryAfterMissingReceipt({ api, db, sync, net, win }) {
+    await sync.pull()
+    let key
+    const fetch = win.fetch
+    win.fetch = async (url, options) => {
+      if (options?.method === 'POST' && !key) {
+        key = new Headers(options.headers).get('Idempotency-Key')
+        net.online = false
+        throw new win.TypeError('lost before send')
+      }
+      return fetch(url, options)
+    }
+    await api.createAtom(sample)
+    await sync.flush()
+    check(key && (await db.listMutations())[0]?.state === 'verify', 'missing durable key')
+    net.online = true
+    await sync.flush()
+    check(net.posts.length === 1 && net.posts[0].key === key && !((await db.listMutations()).length), 'retried with a different operation')
+  },
+  async twoWindows({ api, db, sync, net, reopen }) {
+    await sync.pull()
+    net.online = false
+    const other = await reopen()
+    const local = await Promise.all([api.createAtom(sample), other.api.createAtom(sample)])
+    await Promise.all([sync.flush(), other.sync.flush()])
+    check(local[0].id !== local[1].id && (await db.listMutations()).length === 2, 'colliding local IDs')
+    net.online = true
+    await Promise.all([sync.flush(), other.sync.flush(), sync.flush()])
+    check(net.posts.length === 2 && new Set(net.posts.map(x => x.key)).size === 2 && net.notes.length === 2, 'duplicate or lost user intent')
+    check((await db.listMutations()).length === 0, 'unfinished after concurrent drain')
+  },
+  async unknownLibrary({ api, db, sync, net }) {
+    net.online = false
+    await api.createAtom(sample)
+    await sync.flush()
+    net.online = true
+    await sync.pull()
+    const rows = await db.listMutations()
+    check(rows.length === 1 && rows[0].state === 'unbound' && net.posts.length === 0, 'unbound draft auto-sent')
+    await sync.bindDraft(rows[0].id)
+    await sync.flush()
+    check(net.notes.length === 1 && !(await db.listMutations()).length, 'explicit bind failed')
+  },
+  async changedEpoch({ api, db, sync, net }) {
+    await sync.pull()
+    net.online = false
+    await api.createAtom(sample)
+    await sync.flush()
+    net.online = true
+    net.epoch = '2'
+    await sync.flush()
+    check(!net.posts.length && (await db.listMutations()).length === 1, 'sent draft to restored library')
+    net.epoch = '1'
+    await sync.flush()
+    check(net.notes.length === 1, 'original library did not recover')
+  },
+  async legacy({ api, db, sync, net }) {
+    await sync.pull()
+    await sync.flush()
+    const rows = await db.listMutations()
+    check(!net.posts.length && !net.otherWrites && rows.length === 3, 'v1 or orphan replayed / lost')
+    check(rows.every(r => r.state === 'legacy'), 'unidentified history not isolated')
+    const fresh = await api.createAtom(sample)
+    check(![-1, -2].includes(fresh.id), 'temp id reused on migration')
+    await sync.flush()
+    check((await db.listMutations()).length === 3 && net.posts.length === 1, 'legacy entry blocked fresh work')
+  },
+  async failedPull({ db, sync, net }) {
+    net.notes = [note(1)]
+    await sync.pull()
+    net.notes = [note(2)]
+    net.broken = true
+    await sync.pull()
+    check((await db.getAllAtoms()).map(a => a.id).join() === '1', 'partial mirror replaced verified data')
+  },
+  async deleteEdges({ api, db, sync, net }) {
+    net.notes = [note(1), note(2), note(3)]
+    net.edges = [[1, 2], [2, 3], [1, 3]].map(([sourceAtomId, targetAtomId], index) => ({
+      id: index + 1, sourceAtomId, targetAtomId, reason: 'old body', origin: 'AUTO',
+      sourceText: 'left', targetText: 'right', status: 'PENDING', similarity: 0.8, createdAt: note(1).createdAt,
+    }))
+    await sync.pull()
+    await api.deleteAtom(2, 0)
+    net.online = false
+    const edges = await db.getAllConnections()
+    check(edges.length === 1 && edges[0].id === 3 && !edges[0].reason.includes('old body'), 'deleted endpoint or prior reason remained')
+    check((await db.getAllAtoms()).length === 2, 'deleted atom cached')
+    check((await api.listAtomConnections(1, { page: 0, size: 10 })).totalElements === 1, 'offline neighborhood mismatch')
+  },
+  async negativeIds({ api, net }) {
+    await Promise.allSettled([api.deleteAtom(-8, 0), api.connectAtoms(-1, 9), api.updateConnectionStatus(-3, 'IGNORED')])
+    check(!net.otherWrites, 'negative id crossed network boundary')
+  },
+  async rejected({ api, sync, net, db }) {
+    await sync.pull()
+    net.conflict = true
+    await api.createAtom(sample)
+    await sync.flush()
+    await sync.flush()
+    const [item] = await db.listMutations()
+    check(net.posts.length === 1 && item?.state === 'rejected' && item.payload.contentText === sample.contentText, 'rejected item dropped or resent')
+    net.conflict = false
+    await api.createAtom({ ...sample, contentText: 'second' })
+    await sync.flush()
+    check(net.notes.length === 1 && (await db.listMutations()).length === 1, 'permanent conflict blocked next entry')
+  },
+  async noLegacyDowngrade({ api, sync, net, db }) {
+    await sync.pull()
+    net.legacy = true
+    await api.createAtom(sample)
+    await sync.flush()
+    check(!net.posts.length && (await db.listMutations()).length === 1, 'unsafe fallback to unprotected POST')
+  },
+  async validation({ api, net, db }) {
+    const attempts = await Promise.allSettled(['', '  ', 'a'.repeat(10001)].map(contentText => api.createAtom({ ...sample, contentText })))
+    check(attempts.every(a => a.status === 'rejected') && !net.posts.length && !(await db.listMutations()).length, 'invalid payload accepted')
+  },
+}
+
+export async function run() {
+  const results = []
+  for (const [name, test] of Object.entries(cases)) {
+    const dbName = 'aether-offline-test-' + crypto.randomUUID()
+    const frames = []
+    const net = service()
+    const reopen = async () => {
+      const frame = document.createElement('iframe')
+      frame.hidden = true
+      document.body.append(frame)
+      frames.push(frame)
+      const win = frame.contentWindow
+      const open = win.indexedDB.open.bind(win.indexedDB)
+      win.indexedDB.open = (_name, version) => open(dbName, version)
+      win.fetch = async (...args) => {
+        try { return await net.fetch(...args) } catch (e) { throw new win.TypeError(e.message) }
+      }
+      const loader = win.Function('url', 'return import(url)')
+      const [api, db, sync] = await Promise.all(['api', 'localdb', 'sync'].map(key =>
+        loader(new URL('../src/' + key + '.ts', import.meta.url).href)))
+      return { api, db, sync, win }
+    }
+    try {
+      if (name === 'legacy') await seedV1(dbName)
+      const env = await reopen()
+      await test({ ...env, net, reopen })
+      results.push('PASS ' + name)
+    } catch (error) {
+      results.push('FAIL ' + name + ' ' + String(error))
+    } finally {
+      frames.forEach(frame => frame.remove())
+      indexedDB.deleteDatabase(dbName)
+    }
+  }
+  return results
+}
