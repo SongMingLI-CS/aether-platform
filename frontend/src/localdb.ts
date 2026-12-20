@@ -354,6 +354,24 @@ export async function getAllAtoms(): Promise<AtomResponse[]> {
   })
 }
 
+// Read the offset-affecting drafts and the visible rows in the same transaction.
+// A server-only page never needs a full scan of the local notes.
+export function atomSnapshot(library: Library, offline = false) {
+  return transact('readonly', async stores => {
+    const current = await mirror(stores.meta)
+    if (current.changed || !sameLibrary(library, current.library)) throw new Error('知识库已变更，请重新打开页面')
+    const rows = await request(stores.outbox.getAll()) as LocalMutation[]
+    const active = rows.filter(row => row.state === 'ready' || row.state === 'verify')
+    const local = offline || active.some(row => row.state === 'verify') || !!(active.length && current.lastSyncAt) ||
+      (await deletionRows(stores.meta)).length > 0
+    const atoms = local || active.length ? await visibleAtoms(stores, current, rows) : []
+    const drafts = atoms.filter(atom => atom.id < 0)
+    const offsets = drafts.map(atom => atom.id).join(',')
+    const key = (current.catalogueRevision ?? 'local-' + current.revision) + '/' + offsets
+    return { local, key, atoms, drafts, offsets, complete: !!current.lastSyncAt }
+  })
+}
+
 export async function getAllConnections(): Promise<ConnectionResponse[]> {
   return transact('readonly', async stores => visibleEdges(stores, await mirror(stores.meta)))
 }

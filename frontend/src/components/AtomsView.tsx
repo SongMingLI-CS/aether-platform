@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { DragEvent as ReactDragEvent, FormEvent, MouseEvent } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import type { AtomComposer } from './useAtomComposer'
-import { deleteAtom, listAtomConnections, listAtoms, selectedAtom } from '../api'
+import { deleteAtom, listAtomConnections, listAtoms, ListChanged, selectedAtom } from '../api'
 import { ApiError, VersionCheckUnavailable } from '../transport'
 import type { AtomResponse, ConnectionResponse, ContentType } from '../types'
 import {
@@ -42,6 +42,7 @@ export default function AtomsView({ composer, selectedId, onBack }: {
   const [loadingMore, setLoadingMore] = useState(false)
   const [pageFailed, setPageFailed] = useState(false)
   const pageInFlight = useRef<number | null>(null)
+  const pageSnapshot = useRef<string | undefined>(undefined)
   const [hasMore, setHasMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
@@ -142,6 +143,7 @@ export default function AtomsView({ composer, selectedId, onBack }: {
     listAtoms({ page: 0, size: PAGE_SIZE, keyword: debouncedKeyword, contentType })
       .then((data) => {
         if (version !== queryVersion.current) return
+        pageSnapshot.current = data.snapshot
         setAtoms(data.content)
         setTotal(data.totalElements)
         setHasMore(data.content.length < data.totalElements)
@@ -166,15 +168,19 @@ export default function AtomsView({ composer, selectedId, onBack }: {
     pageInFlight.current = version
     setPageFailed(false)
     setLoadingMore(true)
+    const restart = () => {
+      queryVersion.current++
+      setReloadKey(key => key + 1)
+      showSnack({ message: t('atoms.listChanged') })
+    }
     const nextPage = Math.floor(atoms.length / PAGE_SIZE)
     listAtoms({ page: nextPage, size: PAGE_SIZE, keyword: debouncedKeyword, contentType })
       .then((data) => {
         if (version !== queryVersion.current) return
         const seen = new Set(atoms.map((a) => a.id))
-        if (data.totalElements !== total || data.content.some(atom => seen.has(atom.id)) || !data.content.length) {
-          queryVersion.current++
-          setReloadKey(key => key + 1)
-          showSnack({ message: t('atoms.listChanged') })
+        if (data.snapshot !== pageSnapshot.current || data.totalElements !== total ||
+            data.content.some(atom => seen.has(atom.id)) || !data.content.length) {
+          restart()
           return
         }
         const merged = atoms.concat(data.content)
@@ -182,7 +188,11 @@ export default function AtomsView({ composer, selectedId, onBack }: {
         setHasMore(merged.length < data.totalElements)
         setTotal(data.totalElements)
       })
-      .catch(() => { if (version === queryVersion.current) setPageFailed(true) })
+      .catch(error => {
+        if (version !== queryVersion.current) return
+        if (error instanceof ListChanged) restart()
+        else setPageFailed(true)
+      })
       .finally(() => {
         if (pageInFlight.current === version) pageInFlight.current = null
         if (version === queryVersion.current) setLoadingMore(false)

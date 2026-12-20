@@ -1,6 +1,6 @@
 import type { AtomResponse, ConnectionResponse, ConnectionStatus, PageResult } from './types'
 import {
-  cacheConnection, getAllAtoms, getAllConnections, getMirror, invalidateAtom, listMutations,
+  cacheConnection, getAllAtoms, getAllConnections, getMirror, invalidateAtom, atomSnapshot,
   graphSnapshot, queueAtom, safeConnection, sameLibrary, type Draft, type Mirror,
 } from './localdb'
 import {
@@ -78,36 +78,60 @@ async function pageWithDrafts(params: AtomQuery, mirror: Mirror, drafts: AtomRes
   const local = filterAtoms(drafts, params)
   const offset = Math.max(0, start - local.length)
   const remotePage = Math.floor(offset / size)
-  const first = await listAtomsRaw({ ...params, page: remotePage }, mirror.library)
+  const first = await checkedPage({ ...params, page: remotePage }, mirror.library)
   const content = local.slice(start, start + size)
   content.push(...first.content.slice(offset % size, offset % size + size - content.length))
   const totalElements = local.length + first.totalElements
   if (content.length < size && start + content.length < totalElements) {
-    const second = await listAtomsRaw({ ...params, page: remotePage + 1 }, mirror.library)
-    if (second.totalElements !== first.totalElements) throw new Error('列表已变化，请刷新')
+    const second = await checkedPage({ ...params, page: remotePage + 1 }, mirror.library)
+    if (second.totalElements !== first.totalElements) throw new ListChanged()
     content.push(...second.content.slice(0, size - content.length))
   }
   return { page, size, content, totalElements, totalPages: Math.ceil(totalElements / size) }
 }
 
-export async function listAtoms(params: AtomQuery): Promise<PageResult<AtomResponse>> {
-  const { mirror, library } = await readScope()
-  if (!mirror) return listAtomsRaw(params, library)
-  const rows = await listMutations()
+export class ListChanged extends Error {
+  constructor() { super('列表已变化，请刷新') }
+}
+
+async function checkedPage(params: AtomQuery, library: Mirror['library']) {
+  const result = await listAtomsRaw(params, library)
+  const total = result?.totalElements
+  const size = Math.min(params.size, Math.max(0, total - params.page * params.size))
+  if (!Number.isSafeInteger(total) || total < 0 || result.page !== params.page ||
+      !Array.isArray(result.content) || result.content.length !== size ||
+      result.content.some(row => !Number.isSafeInteger(row?.id) || row.id <= 0) ||
+      new Set(result.content.map(row => row.id)).size !== size) throw new Error('列表响应不完整，请重试')
+  return result
+}
+
+// The key stays in the view. Never append an offline page to an online page,
+// or mix two offsets after an equal-sized replacement on another device.
+export async function listAtoms(params: AtomQuery) {
+  const { mirror, library, initial, versioned } = await readScope()
+  const cached = mirror?.library ? await atomSnapshot(mirror.library) : undefined
+  if (cached?.local) return { ...paginateAtoms(cached.atoms, params), snapshot: 'cache/' + cached.key }
   try {
-    if (rows.some(row => row.state === 'ready' || row.state === 'verify')) {
-      const cached = await getAllAtoms()
-      // A lost response may already be present on the server. Do not merge an uncertain
-      // intent with its own server copy. A verified mirror remains an atomic baseline.
-      if (mirror.lastSyncAt || rows.some(row => row.state === 'verify')) return paginateAtoms(cached, params)
-      return await pageWithDrafts(params, mirror, cached.filter(atom => atom.id < 0))
+    const before = initial ?? (versioned === false ? undefined : await readCapabilities())
+    if (before && library && !sameLibrary(library, before.library)) throw new ListChanged()
+    const scope = before?.library ?? library
+    const page = mirror && cached?.drafts.length
+      ? await pageWithDrafts(params, mirror, cached.drafts)
+      : await checkedPage(params, scope)
+    if (new Set(page.content.map(row => row.id)).size !== page.content.length) throw new ListChanged()
+    if (before?.catalogueRevision !== undefined && (params.page > 0 || page.totalElements > params.size)) {
+      const after = await readCapabilities()
+      if (!sameLibrary(before.library, after.library) || before.catalogueRevision !== after.catalogueRevision) {
+        throw new ListChanged()
+      }
     }
-    return await listAtomsRaw(params, mirror.library)
-  } catch (e) {
-    if (!isOfflineError(e)) throw e
-    const cached = await getAllAtoms()
-    if (cached.length === 0 && !(await getMirror()).lastSyncAt) throw e
-    return paginateAtoms(cached, params)
+    const snapshot = ['server', scope?.libraryId, scope?.epoch, before?.catalogueRevision, cached?.offsets].join('/')
+    return { ...page, snapshot }
+  } catch (error) {
+    if (!isOfflineError(error) || !mirror?.library) throw error
+    const local = await atomSnapshot(mirror.library, true)
+    if (!local.atoms.length && !local.complete) throw error
+    return { ...paginateAtoms(local.atoms, params), snapshot: 'cache/' + local.key }
   }
 }
 

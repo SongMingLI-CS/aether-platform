@@ -232,6 +232,78 @@ async function tornGraph({ api, net, win }, change) {
 }
 
 const cases = {
+  async pagingSameTotal({ api, net, win }) {
+    graphRows(net)
+    const info = versioned(net, win)
+    const start = await api.listAtoms({ page: 0, size: 50 })
+    const mid = await api.listAtoms({ page: 1, size: 50 })
+    net.notes[0] = note(103)
+    info.stamp = '9007199254740993'
+    const end = await api.listAtoms({ page: 2, size: 50 })
+    check(start.snapshot === mid.snapshot && end.snapshot !== start.snapshot &&
+      start.totalElements === end.totalElements && end.content.length === 2, 'equal total hid a revision change')
+  },
+  async pagingLostNetwork({ api, sync, net, win, db }) {
+    graphRows(net)
+    const info = versioned(net, win)
+    await sync.pull()
+    info.stamp = '9007199254740993'
+    graphRows(net, 'new')
+    const first = await api.listAtoms({ page: 0, size: 50 })
+    net.online = false
+    const next = await api.listAtoms({ page: 1, size: 50 })
+    const last = await api.listAtoms({ page: 2, size: 50 })
+    check(first.content[0].contentText === 'new102' && next.content[0].contentText === 'old52' &&
+      first.snapshot !== next.snapshot && next.snapshot === last.snapshot, 'online and offline pages had the same snapshot')
+    const local = await db.queueAtom(sample)
+    const changed = await api.listAtoms({ page: 0, size: 50 })
+    check(changed.snapshot !== next.snapshot && changed.content[0].id === local.id, 'local inserts did not invalidate offsets')
+  },
+  async pagingDraftAcrossRevision({ api, db, sync, net, win }) {
+    graphRows(net)
+    net.broken = true
+    const info = versioned(net, win)
+    await sync.pull()
+    check(!(await db.getMirror()).lastSyncAt, 'fixture needs an interrupted first pull')
+    const draft = await db.queueAtom(sample)
+    const send = win.fetch
+    let changed = false
+    win.fetch = async (url, init) => {
+      const result = await send(url, init)
+      if (!changed && String(url).includes('/atoms?page=0')) {
+        changed = true
+        net.notes.splice(49, 1, note(103))
+        info.stamp = '9007199254740993'
+      }
+      return result
+    }
+    const [mixed] = await Promise.allSettled([api.listAtoms({ page: 1, size: 50 })])
+    check(changed && mixed.status === 'rejected', 'draft caused mixed remote pages')
+    win.fetch = send
+    const next = await api.listAtoms({ page: 1, size: 50 })
+    check(next.content.length === 50 && next.content[0].id === 103 &&
+      next.content.at(-1).id === 4 && !net.posts.length && (await db.getAllAtoms())[0].id === draft.id,
+      'stable retry used the wrong draft offset')
+  },
+  async listPendingDelete({ api, db, net, sync, win }) {
+    scopedRows(net)
+    versioned(net, win)
+    await sync.pull()
+    const row = await db.beginDeletion(7, 0, (await db.getMirror()).library)
+    const first = await api.listAtoms({ page: 0, size: 50 })
+    check(first.content.map(n => n.id).join() === '8' && !net.otherWrites && !net.lookups,
+      'unresolved deletion reappeared on online list')
+    await db.finishDeletion(row)
+    const restored = await api.listAtoms({ page: 0, size: 50 })
+    check(restored.totalElements === 2 && restored.snapshot !== first.snapshot, 'released deletion did not refresh')
+  },
+  async pagingRejectsDuplicate({ api, net, win }) {
+    graphRows(net)
+    versioned(net, win)
+    net.notes[1] = net.notes[0]
+    const [invalid] = await Promise.allSettled([api.listAtoms({ page: 0, size: 50 })])
+    check(invalid.status === 'rejected', 'duplicate IDs accepted in a single page')
+  },
   graphSameTotal: env => tornGraph(env, 'equal-size replacement'),
   graphChangedEpoch: env => tornGraph(env, 'epoch'),
   graphProtocolChanged: env => tornGraph(env, 'downgrade'),

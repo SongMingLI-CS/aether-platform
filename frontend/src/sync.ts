@@ -113,7 +113,7 @@ export async function readScope() {
   const library = mirror?.library ?? displayed ?? snapshot.library
   if (displayed === undefined) displayed = library
   if (displayed && !sameLibrary(displayed, library)) throw new Error('知识库已变更，请重新打开页面')
-  return { mirror, library, initial }
+  return { mirror, library, initial, versioned: versionedCatalogue }
 }
 
 export function withLibrary<T>(fn: (library: Library, supportsDeleteReceipt: boolean) => Promise<T>, options?: { requireVersion: boolean }): Promise<T> {
