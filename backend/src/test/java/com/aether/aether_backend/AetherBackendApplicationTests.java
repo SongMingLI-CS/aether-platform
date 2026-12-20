@@ -142,6 +142,8 @@ class AetherBackendApplicationTests {
     void concurrentCreateIsReplayableUntilDeletedWithoutRevivingContent() throws Exception {
         var caps = json.readTree(mvc.perform(get("/api/v1/capabilities")).andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsByteArray()).get("data");
+        assertThat(caps.path("catalogueRevision").isTextual()).isTrue();
+        assertThat(caps.path("catalogueRevision").asText()).matches("0|[1-9][0-9]{0,18}");
         var library = caps.get("libraryId").asText();
         var epoch = caps.get("epoch").asText();
         String key = UUID.randomUUID().toString();

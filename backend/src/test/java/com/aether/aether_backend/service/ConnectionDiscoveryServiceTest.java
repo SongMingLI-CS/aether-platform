@@ -19,6 +19,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import com.aether.aether_backend.domain.ConnectionStatus;
 import com.aether.aether_backend.domain.ContentType;
@@ -44,6 +45,9 @@ class ConnectionDiscoveryServiceTest {
     private VectorStore vectorStore;
     @Mock
     private ApplicationEventPublisher eventPublisher;
+
+    @Mock
+    private PlatformTransactionManager transactions;
 
     @InjectMocks
     private ConnectionDiscoveryService discoveryService;

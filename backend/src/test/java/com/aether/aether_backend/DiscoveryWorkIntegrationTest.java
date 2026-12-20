@@ -27,6 +27,8 @@ import com.aether.aether_backend.common.config.EmbeddingIndexInitializer;
 import com.aether.aether_backend.domain.ContentType;
 import com.aether.aether_backend.dto.AtomCreateRequest;
 import com.aether.aether_backend.dto.AtomUpdateRequest;
+import com.aether.aether_backend.service.OperationService;
+import com.aether.aether_backend.service.ConnectionDiscoveryService;
 import com.aether.aether_backend.service.DiscoveryWorker;
 import com.aether.aether_backend.service.DiscoveryWorkQueue;
 import com.aether.aether_backend.service.KnowledgeConnectionService;
@@ -47,6 +49,8 @@ class DiscoveryWorkIntegrationTest {
     @Autowired private JdbcTemplate jdbc;
     @Autowired private PlatformTransactionManager transactions;
 
+    @Autowired private OperationService operations;
+    @Autowired private ConnectionDiscoveryService maintenance;
     @Autowired private DiscoveryWorkQueue queue;
     @Autowired private DiscoveryWorker worker;
     @Autowired private EmbeddingIndexInitializer initializer;
@@ -77,6 +81,22 @@ class DiscoveryWorkIntegrationTest {
 
     private int count(long id) {
         return jdbc.queryForObject("SELECT COUNT(*) FROM discovery_work WHERE atom_id=?", Integer.class, id);
+    }
+
+    @Test
+    void maintenancePublishesNewSuggestionsInOneCommitWithoutACallerTransaction() {
+        long first = create("synthetic shared discovery maintenance record");
+        long second = create("synthetic shared discovery maintenance record");
+        long third = create("synthetic shared discovery maintenance record");
+        maintenance.processAtom(first);
+        maintenance.processAtom(second);
+        long previous = Long.parseLong(operations.capabilities().catalogueRevision());
+
+        maintenance.processAtom(third);
+        assertThat(pairs.count()).isEqualTo(3);
+        assertThat(operations.capabilities().catalogueRevision()).isEqualTo(Long.toString(previous + 1));
+        maintenance.processAtom(third);
+        assertThat(operations.capabilities().catalogueRevision()).isEqualTo(Long.toString(previous + 1));
     }
 
     @Test
@@ -456,5 +476,87 @@ class DiscoveryWorkIntegrationTest {
         assertThat(count(recent)).isOne();
         assertThat(worker.runOne()).isTrue();
         assertThat(pairs.findByAtomPair(prior, recent)).isPresent();
+    }
+
+    private long catalogueVersion() {
+        assertThat(operations.capabilities().features()).contains("catalogue-revision-v1");
+        return jdbc.queryForObject("SELECT revision FROM catalogue_revision WHERE singleton=1", Long.class);
+    }
+
+    @Test
+    void catalogueTracksCommittedContentAndMetadataWithoutWakingTheIndexerForTypeOnlyEdits() {
+        long initial = catalogueVersion();
+        long id = create("synthetic catalogue metadata");
+        assertThat(catalogueVersion()).isGreaterThan(initial);
+        assertThat(worker.runOne()).isTrue();
+        long beforeType = catalogueVersion();
+        atoms.update(id, new AtomUpdateRequest(null, ContentType.MARKDOWN), 0L);
+        assertThat(count(id)).isZero();
+        long afterType = catalogueVersion();
+        assertThat(afterType).isGreaterThan(beforeType);
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            atoms.update(id, new AtomUpdateRequest("rolled back edit", null), 1L);
+            tx.setRollbackOnly();
+        });
+        assertThat(catalogueVersion()).isEqualTo(afterType);
+        assertThat(atoms.getById(id).getVersion()).isEqualTo(1L);
+        atoms.update(id, new AtomUpdateRequest("committed edit", null), 1L);
+        long afterText = catalogueVersion();
+        assertThat(afterText).isGreaterThan(afterType);
+        atoms.delete(id, 2L);
+        assertThat(catalogueVersion()).isGreaterThan(afterText);
+    }
+
+    @Test
+    void catalogueTracksManualSuggestionsReviewAndRemovalWithoutChangingAtomCount() {
+        String text = "两条合成笔记的内容完全相同，以验证跨会话的建议变化";
+        long a = create(text);
+        long b = create(text);
+        long beforeWorker = catalogueVersion();
+        assertThat(worker.runOne()).isTrue();
+        assertThat(worker.runOne()).isTrue();
+        long afterWorker = catalogueVersion();
+        assertThat(afterWorker).isGreaterThan(beforeWorker);
+        var pair = pairs.findByAtomPair(a, b).orElseThrow();
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            connections.updateStatus(pair.getId(), ConnectionStatus.CONFIRMED);
+            tx.setRollbackOnly();
+        });
+        assertThat(catalogueVersion()).isEqualTo(afterWorker);
+        atoms.update(b, new AtomUpdateRequest(text + "。", null), 0L);
+        assertThat(pairs.findByAtomPair(a, b)).isEmpty();
+        long afterEdit = catalogueVersion();
+        assertThat(afterEdit).isGreaterThan(afterWorker);
+        var manual = connections.createManual(a, b);
+        long afterLink = catalogueVersion();
+        assertThat(afterLink).isGreaterThan(afterEdit);
+        connections.updateStatus(manual.id(), ConnectionStatus.IGNORED);
+        assertThat(catalogueVersion()).isGreaterThan(afterLink);
+    }
+
+    @Test
+    void catalogueRevisionDoesNotBlockReadersOrPublishAnUncommittedEdit() throws Exception {
+        long a = create("commit boundary");
+        long previous = catalogueVersion();
+        CountDownLatch edited = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        var writer = CompletableFuture.runAsync(() -> new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            atoms.update(a, new AtomUpdateRequest("changed", null), 0L);
+            edited.countDown();
+            try {
+                if (!release.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Timed out");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }));
+        try {
+            assertThat(edited.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(catalogueVersion()).isEqualTo(previous);
+        } finally {
+            release.countDown();
+        }
+        writer.get(10, TimeUnit.SECONDS);
+        assertThat(catalogueVersion()).isGreaterThan(previous);
     }
 }

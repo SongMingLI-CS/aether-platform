@@ -102,14 +102,21 @@ function libraryHeaders(library: Library) {
 export class VersionCheckUnavailable extends Error {}
 
 export async function readCapabilities(requireVersion = false) {
-  const caps = await request<Library & { protocolVersion: number; features: string[] }>({ action: 'capabilities' }, '/capabilities')
+  const caps = await request<Library & { protocolVersion: number; features: string[]; catalogueRevision?: string }>({ action: 'capabilities' }, '/capabilities')
   if (caps?.protocolVersion !== 1 || !Array.isArray(caps.features) || !caps.features.includes('atom-create-v1') ||
       !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(caps.libraryId) ||
       !/^[1-9]\d{0,18}$/.test(caps.epoch)) {
     throw new Error('当前后端不支持创建回执，已暂停同步')
   }
   if (requireVersion && !caps.features.includes('atom-version-v1')) throw new VersionCheckUnavailable()
+  const catalogueRevision = caps.features.includes('catalogue-revision-v1') ? caps.catalogueRevision : undefined
+  if (caps.features.includes('catalogue-revision-v1') && (typeof catalogueRevision !== 'string' ||
+      !/^(0|[1-9]\d{0,18})$/.test(catalogueRevision) ||
+      (catalogueRevision.length === 19 && catalogueRevision > '9223372036854775807'))) {
+    throw new InvalidResponse('Invalid catalogue revision')
+  }
   return {
+    catalogueRevision,
     library: { libraryId: caps.libraryId, epoch: String(caps.epoch) },
     supportsDeleteReceipt: caps.features.includes('atom-delete-v1'),
   }

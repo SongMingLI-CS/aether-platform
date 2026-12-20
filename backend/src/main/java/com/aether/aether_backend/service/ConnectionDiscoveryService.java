@@ -9,6 +9,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.aether.aether_backend.domain.ConnectionStatus;
 import com.aether.aether_backend.domain.KnowledgeAtom;
@@ -40,6 +42,7 @@ public class ConnectionDiscoveryService {
     private final EmbeddingClient embeddingClient;
     private final VectorStore vectorStore;
     private final ApplicationEventPublisher eventPublisher;
+    private final TransactionTemplate maintenance;
 
     @Value("${aether.discovery.min-similarity:0.6}")
     private double minSimilarity;
@@ -51,7 +54,9 @@ public class ConnectionDiscoveryService {
                                       KnowledgeConnectionRepository connectionRepository,
                                       EmbeddingClient embeddingClient,
                                       VectorStore vectorStore,
-                                      ApplicationEventPublisher eventPublisher) {
+                                      ApplicationEventPublisher eventPublisher,
+                                      PlatformTransactionManager transactions) {
+        this.maintenance = new TransactionTemplate(transactions);
         this.atomRepository = atomRepository;
         this.connectionRepository = connectionRepository;
         this.embeddingClient = embeddingClient;
@@ -64,7 +69,11 @@ public class ConnectionDiscoveryService {
         KnowledgeAtom atom = atomRepository.findById(atomId).orElse(null);
         if (atom == null) return;
         float[] vector = embed(atom);
-        if (index(atomId, vector)) saveSuggestions(atomId, search(vector), id -> true);
+        if (!index(atomId, vector)) return;
+        // External embedding, index and search I/O must not extend the write
+        // transaction. Publish the inserted suggestions and revision together.
+        List<ScoredAtom> hits = search(vector);
+        maintenance.executeWithoutResult(tx -> saveSuggestions(atomId, hits, id -> true));
     }
 
     float[] embed(KnowledgeAtom atom) {

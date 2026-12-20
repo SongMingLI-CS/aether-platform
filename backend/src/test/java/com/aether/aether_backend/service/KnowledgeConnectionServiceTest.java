@@ -34,6 +34,9 @@ class KnowledgeConnectionServiceTest {
     @Mock
     private KnowledgeAtomRepository atomRepository;
 
+    @Mock
+    private org.springframework.context.ApplicationEventPublisher events;
+
     @InjectMocks
     private KnowledgeConnectionService service;
 

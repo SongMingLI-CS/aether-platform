@@ -5,6 +5,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -33,9 +34,11 @@ public class KnowledgeConnectionService {
 
     private final KnowledgeConnectionRepository connectionRepository;
     private final KnowledgeAtomRepository atomRepository;
+    private final ApplicationEventPublisher events;
 
     public KnowledgeConnectionService(KnowledgeConnectionRepository connectionRepository,
-                                      KnowledgeAtomRepository atomRepository) {
+                                      KnowledgeAtomRepository atomRepository, ApplicationEventPublisher events) {
+        this.events = events;
         this.connectionRepository = connectionRepository;
         this.atomRepository = atomRepository;
     }
@@ -74,8 +77,10 @@ public class KnowledgeConnectionService {
         if (source == null || target == null) {
             throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "连接端点已不可见");
         }
+        if (connection.getStatus() == status) return ConnectionResponse.from(connection, source, target);
         connection.setStatus(status);
         connectionRepository.save(connection);
+        events.publishEvent(new CatalogueRevision.Changed());
         return ConnectionResponse.from(connection, source, target);
     }
 
@@ -111,6 +116,7 @@ public class KnowledgeConnectionService {
             connection = connectionRepository.save(new KnowledgeConnection(
                     a, b, 1.0, ConnectionStatus.CONFIRMED, "手动建立连接", ConnectionOrigin.MANUAL));
         }
+        events.publishEvent(new CatalogueRevision.Changed());
         return toResponse(connection);
     }
 

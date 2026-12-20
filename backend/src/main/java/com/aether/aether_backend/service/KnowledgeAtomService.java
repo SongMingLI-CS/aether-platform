@@ -81,15 +81,16 @@ public class KnowledgeAtomService {
             contentChanged = !request.contentText().equals(atom.getContentText());
             if (contentChanged) atom.setContentText(request.contentText());
         }
-        if (request.contentType() != null) {
-            atom.setContentType(request.contentType());
-        }
+        boolean typeChanged = request.contentType() != null && atom.getContentType() != request.contentType();
+        if (typeChanged) atom.setContentType(request.contentType());
         KnowledgeAtom saved = repository.save(atom);
         // A scoped request has an outer transaction. Flush before constructing
         // the response so that @Version and @PreUpdate are already reflected.
         repository.flush();
         if (contentChanged) {
             eventPublisher.publishEvent(new AtomUpdatedEvent(saved.getId()));
+        } else if (typeChanged) {
+            eventPublisher.publishEvent(new CatalogueRevision.Changed());
         }
         return saved;
     }

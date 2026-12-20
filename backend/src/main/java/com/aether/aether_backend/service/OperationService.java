@@ -23,7 +23,8 @@ import com.aether.aether_backend.repository.KnowledgeAtomRepository;
 @Service
 public class OperationService {
 
-    public record Capabilities(String libraryId, String epoch, int protocolVersion, List<String> features) {}
+    public record Capabilities(String libraryId, String epoch, int protocolVersion, List<String> features,
+                               String catalogueRevision) {}
     public record Receipt(String libraryId, String epoch, UUID operationId, long resourceId,
                           long appliedVersion, Instant appliedAt, boolean visible, String kind) {}
     private record Reservation(byte[] digest, Long atomId, String kind) {}
@@ -40,8 +41,13 @@ public class OperationService {
 
     @Transactional(readOnly = true)
     public Capabilities capabilities() {
-        return jdbc.queryForObject("SELECT library_id, epoch FROM library_identity WHERE singleton = 1",
-                (row, i) -> new Capabilities(row.getString(1), row.getString(2), 1, List.of("atom-create-v1", "atom-version-v1", "atom-delete-v1")));
+        return jdbc.queryForObject("""
+                SELECT i.library_id, i.epoch, c.revision
+                FROM library_identity i JOIN catalogue_revision c ON i.singleton=c.singleton
+                WHERE i.singleton=1
+                """, (row, i) -> new Capabilities(row.getString(1), row.getString(2), 1,
+                List.of("atom-create-v1", "atom-version-v1", "atom-delete-v1", "catalogue-revision-v1"),
+                row.getString(3)));
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)

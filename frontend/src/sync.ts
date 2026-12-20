@@ -21,6 +21,10 @@ type Listener = (snapshot: SyncSnapshot) => void
 
 let channel: BroadcastChannel | undefined
 let libraryChanged = false
+// Unknown is distinct from a backend that explicitly lacks revision support.
+let versionedCatalogue: boolean | undefined
+let probeFailures = 0
+let nextProbeAt = 0
 let started = false
 let running: Promise<void> | undefined
 let requestedPull = false
@@ -74,19 +78,17 @@ async function exclusive<T>(fn: () => Promise<T>): Promise<T> {
 
 async function inspectLibrary(requireVersion = false) {
   const caps = await readCapabilities(requireVersion)
+  versionedCatalogue = caps.catalogueRevision !== undefined
   const { library } = caps
   const mirror = await observeLibrary(library)
   libraryChanged = mirror.changed
   if (mirror.changed) {
+    const firstNotice = snapshot.status !== 'changed'
     emit({ status: 'changed', library: mirror.library })
-    notifyMirror()
+    if (firstNotice) notifyMirror()
     throw new Error('知识库或恢复代次已变更，请返回原库核对')
   }
   return caps
-}
-
-async function checkLibrary() {
-  return (await inspectLibrary()).library
 }
 
 export function withLibrary<T>(fn: (library: Library, supportsDeleteReceipt: boolean) => Promise<T>, options?: { requireVersion: boolean }): Promise<T> {
@@ -211,7 +213,7 @@ async function reviewDeletion(row: PendingDelete, retry: boolean) {
     try {
       if (await deletionConfirmed(entry) || !retry) await finishDeletion(entry)
       else await sendDeletion(entry)
-      await updateMirror(library)
+      await updateMirror(await inspectLibrary())
     } finally { await deletionUpdated() }
   }, { requireVersion: true })
 }
@@ -219,11 +221,19 @@ async function reviewDeletion(row: PendingDelete, retry: boolean) {
 export const retryDeletion = (row: PendingDelete) => reviewDeletion(row, true)
 export const dismissDeletion = (row: PendingDelete) => reviewDeletion(row, false)
 
-async function updateMirror(library: Library, compare = false) {
+type Capabilities = Awaited<ReturnType<typeof readCapabilities>>
+
+async function updateMirror(before: Capabilities, compare = false) {
+  const { library, catalogueRevision } = before
   await verifyDeletions(library)
   const base = await getMirror()
   const { atoms, edges } = await fetchMirror(library)
-  const applied = sameLibrary(library, await checkLibrary()) && await replaceMirror(base, atoms, edges, compare)
+  const after = await inspectLibrary()
+  // Page sizes and IDs alone cannot detect a delete and insertion that
+  // cancel each other. Compare the full revision as a string, including
+  // upgrades/downgrades in the middle of the read. Never mix two epochs.
+  const applied = sameLibrary(library, after.library) && catalogueRevision === after.catalogueRevision &&
+    await replaceMirror(base, atoms, edges, compare, catalogueRevision)
   if (!applied) throw new Error('同步期间数据已变化，请重新核对')
   return applied !== 'unchanged'
 }
@@ -248,7 +258,8 @@ function readCatalogue(background: boolean): Promise<CatalogueResult> {
       return 'offline'
     }
     await refresh('syncing')
-    const updated = await updateMirror(await checkLibrary(), background)
+    const restoring = libraryChanged
+    const updated = await updateMirror(await inspectLibrary(), background && !restoring)
     await refresh('idle')
     if (updated || explicitRefresh) notifyMirror()
     if (snapshot.status === 'changed') return 'changed'
@@ -262,7 +273,34 @@ function readCatalogue(background: boolean): Promise<CatalogueResult> {
   return catalogueRead
 }
 
-async function synchronize(force: boolean) {
+// Reuse the existing serialized interval. Never turn a read into a forced
+// outbox retry, refresh a hidden tab or copy all pages of an unchanged library.
+async function probeCatalogue() {
+  if (versionedCatalogue === false || catalogueRead ||
+      document.visibilityState !== 'visible' || Date.now() < nextProbeAt) return
+  try {
+    const recovering = versionedCatalogue === undefined || libraryChanged
+    const before = await inspectLibrary()
+    if (document.visibilityState !== 'visible' || !navigator.onLine) return
+    const mirror = await getMirror()
+    if (recovering || before.catalogueRevision !== mirror.catalogueRevision) {
+      const updated = await updateMirror(before, !recovering)
+      await refresh('idle')
+      if (updated) notifyMirror()
+    } else if (probeFailures > 0) {
+      await refresh('idle')
+    }
+    probeFailures = 0
+    nextProbeAt = 0
+  } catch (error) {
+    probeFailures = Math.min(probeFailures + 1, 6)
+    const delay = Math.min(120000, 5000 * 2 ** (probeFailures - 1))
+    nextProbeAt = Math.max(Date.now() + delay, error instanceof ApiError ? error.retryAt ?? 0 : 0)
+    throw error
+  }
+}
+
+async function synchronize(force: boolean, periodic: boolean) {
   if (!navigator.onLine) return refresh('offline')
   const all = await listMutations()
   const now = Date.now()
@@ -271,9 +309,18 @@ async function synchronize(force: boolean) {
   const paused = all.some(row => row.state === 'verify' && row.throttled && row.nextAttemptAt && row.nextAttemptAt > now)
   const rows = paused ? [] : all.filter((row): row is Pending =>
     (row.state === 'ready' || row.state === 'verify') && (force || !row.nextAttemptAt || row.nextAttemptAt <= now))
-  if (!force && !rows.length) return refresh(snapshot.status)
+  if (!force && !rows.length) {
+    await refresh(snapshot.status)
+    // A pending deletion intentionally hides its target and cannot establish
+    // a complete revision. Reconcile on explicit reads, resume or reconnect.
+    if (periodic && !paused && !snapshot.deletions.length && !all.some(row => row.state === 'verify')) {
+      await probeCatalogue()
+    }
+    return
+  }
   await refresh('syncing')
-  const library = await checkLibrary()
+  const before = await inspectLibrary()
+  const { library } = before
   let replaced = false
   try {
     for (const row of rows) {
@@ -282,7 +329,8 @@ async function synchronize(force: boolean) {
         return
       }
     }
-    await updateMirror(library)
+    // A delivery can advance the server revision before the first page.
+    await updateMirror(rows.length ? await inspectLibrary() : before)
     replaced = true
     await refresh('idle')
   } finally {
@@ -291,7 +339,7 @@ async function synchronize(force: boolean) {
   }
 }
 
-function schedule(force: boolean, newIntent = false): Promise<void> {
+function schedule(force: boolean, newIntent = false, periodic = false): Promise<void> {
   requestedPull ||= force
   if (running) {
     requestedPass ||= newIntent || force
@@ -302,8 +350,11 @@ function schedule(force: boolean, newIntent = false): Promise<void> {
       const full = requestedPull
       requestedPass = requestedPull = false
       try {
-        await exclusive(() => synchronize(full))
+        const probe = periodic
+        periodic = false
+        await exclusive(() => synchronize(full, probe))
       } catch (error) {
+        if (error instanceof ApiError && error.retryAt) nextProbeAt = Math.max(nextProbeAt, error.retryAt)
         try { await refresh(isOfflineError(error) ? 'offline' : 'error') }
         catch { emit({ status: 'error' }) }
       }
@@ -359,5 +410,5 @@ export function startSync(): void {
   window.addEventListener('online', () => void pull())
   window.addEventListener('offline', () => emit({ status: libraryChanged ? 'changed' : 'offline' }))
   void pull()
-  window.setInterval(() => void flush(), 5000)
+  window.setInterval(() => void schedule(false, false, true), 5000)
 }

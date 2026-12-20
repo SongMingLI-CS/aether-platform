@@ -138,7 +138,200 @@ async function eventually(test, detail) {
   throw new Error(detail)
 }
 
+// A versioned server uses decimal strings even above Number.MAX_SAFE_INTEGER.
+// Capture only the app's own timer, so the cases do not depend on wall-clock time.
+function versioned(net, win) {
+  const origin = win.fetch
+  const stats = { stamp: '9007199254740992', probes: 0, reads: 0, legacy: false }
+  win.fetch = (url, init) => {
+    if (String(url).includes('/capabilities')) {
+      stats.probes++
+      if (!stats.legacy) return response({ libraryId, epoch: net.epoch, protocolVersion: 1,
+        features: ['atom-create-v1', 'atom-version-v1', 'atom-delete-v1', 'catalogue-revision-v1'], catalogueRevision: stats.stamp })
+    }
+    if (String(url).includes('/atoms?')) stats.reads++
+    return origin(url, init)
+  }
+  let scheduled
+  win.setInterval = (fn, ms) => {
+    if (ms === 5000) scheduled = fn
+    return 1
+  }
+  stats.pulse = async sync => {
+    check(scheduled, 'missing scheduled sync')
+    scheduled()
+    await sync.flush()
+  }
+  return stats
+}
+
 const cases = {
+  async catalogueRecoversWhenFirstContactFails({ sync, net, win, db }) {
+    visibility(win)
+    const info = versioned(net, win)
+    net.notes = [note(7)]
+    const send = win.fetch
+    win.fetch = async () => { throw new win.TypeError('temporary network interruption') }
+    sync.startSync()
+    await sync.flush()
+    check(!(await db.getMirror()).lastSyncAt, 'initial error marked as fresh')
+    win.fetch = send
+    await info.pulse(sync)
+    check((await db.getAllAtoms())[0]?.id === 7 && info.reads === 1, 'active tab never retried first contact')
+    await info.pulse(sync)
+    check(info.reads === 1 && !net.posts.length, 'successful recovery did not settle')
+  },
+  async catalogueFirstProbeObservesRetryAfter({ sync, net, win, db }) {
+    visibility(win)
+    const info = versioned(net, win)
+    const send = win.fetch
+    const original = win.Date.now
+    const start = original()
+    try {
+      win.fetch = async () => new win.Response('', { status: 503, headers: { 'Retry-After': '120' } })
+      sync.startSync()
+      await sync.flush()
+      win.fetch = send
+      win.Date.now = () => start + 60000
+      await info.pulse(sync)
+      check(info.probes === 0, 'initial Retry-After ignored')
+      win.Date.now = () => start + 125000
+      await info.pulse(sync)
+      check((await db.getMirror()).lastSyncAt && info.reads === 1, 'server cooldown never released')
+    } finally { win.Date.now = original }
+  },
+  async catalogueReturnsToOriginalScope({ sync, net, win, db }) {
+    const show = visibility(win)
+    const info = versioned(net, win)
+    net.notes = [note(8)]
+    sync.startSync()
+    await sync.pull()
+    net.epoch = '2'
+    await info.pulse(sync)
+    check((await db.getMirror()).changed && !(await db.getAllAtoms()).length, 'scope not hidden')
+    const reads = info.reads
+    let changes = 0
+    win.addEventListener('aether:mirror-updated', () => changes++)
+    net.epoch = '1'
+    show('hidden')
+    show('visible')
+    await eventually(async () => !(await db.getMirror()).changed && info.reads > reads, 'original scope not fetched')
+    await eventually(() => changes > 0, 'unchanged restored library did not wake the view')
+    check((await db.getAllAtoms())[0]?.id === 8 && !net.posts.length, 'restored wrong scope')
+  },
+  async cataloguePulse({ db, sync, net, win }) {
+    const show = visibility(win)
+    const info = versioned(net, win)
+    net.notes = [note(1)]
+    sync.startSync()
+    await sync.pull()
+    check((await db.getMirror()).catalogueRevision === info.stamp, 'initial snapshot lost its revision')
+    const { probes, reads } = info
+    await info.pulse(sync)
+    check(info.probes === probes + 1 && info.reads === reads, 'unchanged probe downloaded pages or was skipped')
+    const current = (await db.getMirror()).revision
+    show('hidden')
+    info.stamp = '9007199254740993'
+    net.notes = [note(2)]
+    await info.pulse(sync)
+    check(info.probes === probes + 1 && (await db.getMirror()).revision === current, 'hidden probe ran')
+    show('visible')
+    await eventually(async () => (await db.getMirror()).catalogueRevision === info.stamp, 'resume missed update')
+    const before = info.reads
+    net.notes = [note(3)]
+    info.stamp = '9007199254740994'
+    await info.pulse(sync)
+    check(info.reads === before + 1 && (await db.getAllAtoms())[0]?.id === 3, 'running tab missed a committed change')
+    check(!net.posts.length && !net.otherWrites, 'read probe sent a write')
+  },
+  async catalogueRaceWithSameCount({ db, sync, net, win }) {
+    const info = versioned(net, win)
+    net.notes = [note(1)]
+    await sync.pull()
+    const verified = await db.getMirror()
+    const draft = await db.queueAtom(sample)
+    net.notes = Array.from({ length: 101 }, (_, index) => note(index + 2))
+    info.stamp = '9007199254740993'
+    const fetch = win.fetch
+    let raced = false
+    win.fetch = async (url, init) => {
+      const result = await fetch(url, init)
+      if (!raced && String(url).includes('/atoms?')) {
+        raced = true
+        net.notes = [...net.notes.slice(1), note(999)]
+        info.stamp = '9007199254740994'
+      }
+      return result
+    }
+    check(await sync.refreshCatalogue() === 'error' && raced, 'torn snapshot was accepted')
+    check((await db.getMirror()).revision === verified.revision, 'mixed pages replaced last good snapshot')
+    const rows = await db.getAllAtoms()
+    check(rows.length === 2 && rows.some(r => r.id === draft.id) && rows.some(r => r.id === 1), 'draft or old snapshot lost')
+    check(await sync.refreshCatalogue() === 'pending', 'fresh snapshot did not recover')
+    const after = await db.getAllAtoms()
+    check(after.length === 102 && after.some(r => r.id === 999) && !after.some(r => r.id === 2), 'recovery incomplete')
+    check(!net.posts.length && !net.otherWrites, 'catalogue recovery sent a write')
+  },
+  async catalogueInvalidOrLegacy({ db, sync, net, win }) {
+    visibility(win)
+    const info = versioned(net, win)
+    net.notes = [note(1)]
+    sync.startSync()
+    await sync.pull()
+    const before = (await db.getMirror()).revision
+    for (const bad of ['-1', '02', '1.0', 3, undefined, '1'.repeat(20)]) {
+      info.stamp = bad
+      check(await sync.refreshCatalogue() === 'error', 'invalid revision accepted')
+    }
+    check((await db.getMirror()).revision === before, 'malformed metadata advanced mirror')
+    info.legacy = true
+    net.notes = [note(9)]
+    check(await sync.refreshCatalogue() === 'updated', 'legacy full read stopped working')
+    const old = info.probes
+    await info.pulse(sync)
+    check(info.probes === old && (await db.getMirror()).catalogueRevision === undefined, 'legacy backend polled forever')
+    check((await db.getAllAtoms())[0].id === 9, 'legacy snapshot not applied')
+  },
+  async unresolvedDeletionDoesNotPollEveryPage({ api, db, sync, net, win }) {
+    visibility(win)
+    const server = deletingServer(net, win)
+    const info = versioned(net, win)
+    net.notes = [note(1), note(2)]
+    sync.startSync()
+    await sync.pull()
+    server.mode = 'before'
+    const [attempt] = await Promise.allSettled([api.deleteAtom(1, 0)])
+    check(attempt.status === 'rejected' && (await db.listDeletions()).length === 1, 'missing unresolved deletion')
+    const { reads, probes } = info
+    await info.pulse(sync)
+    await info.pulse(sync)
+    check(info.reads === reads && info.probes === probes && !server.queries.length, 'pending deletion polled entire library')
+    check(!((await db.getAllAtoms()).some(n => n.id === 1)) && server.sends.length === 1, 'implied deletion replay')
+    const [intent] = await db.listDeletions()
+    await sync.dismissDeletion(intent)
+    check((await db.getAllAtoms()).length === 2 && server.sends.length === 1, 'manual reconciliation lost row')
+    info.stamp = '9007199254740993'
+    net.notes = [note(2)]
+    await info.pulse(sync)
+    check((await db.getAllAtoms()).length === 1 && server.sends.length === 1, 'did not resume after dismissal')
+  },
+  async catalogueScopeAndThrottle({ db, sync, net, win }) {
+    visibility(win)
+    const info = versioned(net, win)
+    net.notes = [note(1)]
+    sync.startSync()
+    await sync.pull()
+    await db.queueAtom(sample)
+    const [row] = await db.listMutations()
+    await db.transition(row, 'verify')
+    await db.deferDelivery(row, 429, Date.now() + 60000)
+    const before = info.probes
+    await info.pulse(sync)
+    check(info.probes === before && !net.posts.length && !net.lookups, 'whole queue throttle bypassed')
+    net.epoch = '2'
+    check(await sync.refreshCatalogue() === 'changed' && !(await db.getAllAtoms()).length, 'library changed but old data exposed')
+    check((await db.listMutations()).length === 1 && !net.posts.length, 'scope change lost a draft')
+  },
   async isolatedDeleteVerification({ api, db, sync, net, win }) {
     const server = deletingServer(net, win)
     net.notes = [note(1), note(2), note(3)]

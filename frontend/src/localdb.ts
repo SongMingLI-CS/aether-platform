@@ -28,7 +28,7 @@ export type Pending = Creation & {
   throttled?: boolean
 }
 export type LocalMutation = Pending | (Legacy & { id: number; createdAt: number; state: 'legacy' })
-export type Mirror = { library: Library | null; changed: boolean; lastSyncAt: number | null; revision: number }
+export type Mirror = { library: Library | null; changed: boolean; lastSyncAt: number | null; revision: number; catalogueRevision?: string }
 type Stores = { atoms: IDBObjectStore; connections: IDBObjectStore; outbox: IDBObjectStore; meta: IDBObjectStore }
 
 export function sameLibrary(a: Library | null, b: Library | null): boolean {
@@ -132,8 +132,10 @@ async function mirror(meta: IDBObjectStore): Promise<Mirror> {
     { library: null, changed: false, lastSyncAt: null, revision: 0 }
 }
 
-function saveMirror(meta: IDBObjectStore, current: Mirror) {
-  meta.put({ key: 'mirror', value: { ...current, revision: current.revision + 1 } })
+// The revision is only valid for a complete server snapshot. An individual
+// acknowledgement, cache update, local removal or epoch change invalidates it.
+function saveMirror(meta: IDBObjectStore, current: Mirror, catalogueRevision?: string) {
+  meta.put({ key: 'mirror', value: { ...current, revision: current.revision + 1, catalogueRevision } })
 }
 
 export const getMirror = () => transact('readonly', ({ meta }) => mirror(meta))
@@ -276,7 +278,7 @@ async function unchangedRows<T extends { id: number }>(store: IDBObjectStore, in
   return previous.every(row => JSON.stringify(row) === JSON.stringify(byId.get(row.id)))
 }
 
-export async function replaceMirror(base: Mirror, notes: AtomResponse[], edges: ConnectionResponse[], compare = false) {
+export async function replaceMirror(base: Mirror, notes: AtomResponse[], edges: ConnectionResponse[], compare = false, catalogueRevision?: string) {
   const ids = new Set(notes.map(a => a.id))
   if (ids.size !== notes.length || notes.some(a => !Number.isSafeInteger(a.id) || a.id <= 0)) {
     throw new Error('Invalid atom mirror')
@@ -300,7 +302,7 @@ export async function replaceMirror(base: Mirror, notes: AtomResponse[], edges: 
     }
     if (compare && current.lastSyncAt && !uncertain && !deletions.length &&
         await unchangedRows(atoms, notes) && await unchangedRows(connections, edges.map(safeConnection))) {
-      saveMirror(meta, { ...current, lastSyncAt: Date.now() })
+      saveMirror(meta, { ...current, lastSyncAt: Date.now() }, catalogueRevision)
       return 'unchanged' as const
     }
     // Keep every negative key, including work accepted in another window while fetching.
@@ -310,7 +312,9 @@ export async function replaceMirror(base: Mirror, notes: AtomResponse[], edges: 
     for (const edge of edges) {
       if (ids.has(edge.sourceAtomId) && ids.has(edge.targetAtomId)) connections.put(safeConnection(edge))
     }
-    saveMirror(meta, { ...current, lastSyncAt: uncertain || deletions.length ? current.lastSyncAt : Date.now() })
+    const partial = uncertain || deletions.length > 0
+    saveMirror(meta, { ...current, lastSyncAt: partial ? current.lastSyncAt : Date.now() },
+      partial ? undefined : catalogueRevision)
     return true
   })
 }
