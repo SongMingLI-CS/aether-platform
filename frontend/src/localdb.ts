@@ -28,7 +28,7 @@ export type Pending = Creation & {
   throttled?: boolean
 }
 export type LocalMutation = Pending | (Legacy & { id: number; createdAt: number; state: 'legacy' })
-export type Mirror = { library: Library | null; changed: boolean; lastSyncAt: number | null; revision: number; catalogueRevision?: string }
+export type Mirror = { library: Library | null; changed: boolean; lastSyncAt: number | null; revision: number; catalogueRevision?: string; requiresDeleteReceipt?: boolean }
 type Stores = { atoms: IDBObjectStore; connections: IDBObjectStore; outbox: IDBObjectStore; meta: IDBObjectStore }
 
 export function sameLibrary(a: Library | null, b: Library | null): boolean {
@@ -142,13 +142,17 @@ export const getMirror = () => transact('readonly', ({ meta }) => mirror(meta))
 export const listMutations = (): Promise<LocalMutation[]> =>
   transact('readonly', ({ outbox }) => request(outbox.getAll()))
 
-export async function observeLibrary(library: Library): Promise<Mirror> {
+export async function observeLibrary(library: Library, supportsDeleteReceipt = false): Promise<Mirror> {
   return transact('readwrite', async ({ meta }) => {
     const current = await mirror(meta)
     const changed = current.library !== null && !sameLibrary(current.library, library)
-    if (!current.library || current.changed !== changed) {
+    // A later connection to a less capable server must not silently remove
+    // a previously observed guarantee, even after re-opening the window.
+    const upgraded = !changed && supportsDeleteReceipt && !current.requiresDeleteReceipt
+    if (!current.library || current.changed !== changed || upgraded) {
       current.library ??= library
       current.changed = changed
+      if (upgraded) current.requiresDeleteReceipt = true
       saveMirror(meta, current)
       current.revision++
     }

@@ -1,7 +1,7 @@
 import {
   acknowledge, beginDeletion, bindLocalDraft, deferDelivery, finishDeletion, getMirror, invalidateAtom,
   listDeletions, listMutations, observeLibrary, replaceMirror, type PendingDelete,
-  sameLibrary, transition, type Library, type LocalMutation, type Pending,
+  sameLibrary, transition, type Library, type LocalMutation, type Mirror, type Pending,
 } from './localdb'
 import {
   ApiError, InvalidResponse, VersionCheckUnavailable, createAtomRaw, currentAtom, deleteAtomRaw,
@@ -80,7 +80,7 @@ async function inspectLibrary(requireVersion = false) {
   const caps = await readCapabilities(requireVersion)
   versionedCatalogue = caps.catalogueRevision !== undefined
   const { library } = caps
-  const mirror = await observeLibrary(library)
+  const mirror = await observeLibrary(library, caps.supportsDeleteReceipt)
   libraryChanged = mirror.changed
   if (mirror.changed) {
     const firstNotice = snapshot.status !== 'changed'
@@ -91,10 +91,37 @@ async function inspectLibrary(requireVersion = false) {
   return caps
 }
 
+// A window can display IDs from exactly one library and epoch. A later IDB
+// replacement must not authorize an old confirmation dialog in a new library.
+let displayed: Library | null | undefined
+let opening: Promise<Mirror> | undefined
+
+export async function readScope() {
+  let mirror = await getMirror().catch(() => null)
+  if (mirror?.changed || (!mirror && libraryChanged)) throw new Error('知识库已变更，请核对同步详情')
+  if (mirror && !mirror.library) {
+    // Coalesce the graph's two parallel first reads. Never send a scope-free
+    // page request that could later be treated as a writable selection.
+    opening ??= inspectLibrary().then(() => getMirror()).finally(() => { opening = undefined })
+    mirror = await opening
+    if (!mirror.library || mirror.changed) throw new Error('请先核对知识库')
+  }
+  const library = mirror?.library ?? displayed ?? snapshot.library
+  if (displayed === undefined) displayed = library
+  if (displayed && !sameLibrary(displayed, library)) throw new Error('知识库已变更，请重新打开页面')
+  return { mirror, library }
+}
+
 export function withLibrary<T>(fn: (library: Library, supportsDeleteReceipt: boolean) => Promise<T>, options?: { requireVersion: boolean }): Promise<T> {
   return exclusive(async () => {
     if (!navigator.onLine) throw new Error('此操作需要联网确认')
+    // A mutation of an existing ID cannot be the first identity observation.
+    // null denotes an unscoped, read-only window opened without durable storage.
+    const before = options?.requireVersion ? await getMirror() : undefined
+    if (before && (!before.library || displayed === null ||
+        (displayed && !sameLibrary(before.library, displayed)))) throw new Error('请重新打开页面核对知识库')
     const caps = await inspectLibrary(options?.requireVersion)
+    if (before && !sameLibrary(before.library, caps.library)) throw new Error('知识库已变更，请核对同步详情')
     return fn(caps.library, caps.supportsDeleteReceipt)
   })
 }
@@ -193,6 +220,7 @@ export async function deleteOnline(id: number, version: number) {
     if ((await listDeletions()).some(row => row.id === id)) throw new Error('删除结果待核对')
     try {
       if (!supported) {
+        if ((await getMirror()).requiresDeleteReceipt) throw new VersionCheckUnavailable()
         // Compatibility with a positively identified V5 service. Never downgrade
         // an existing key or an ambiguous V6 response to an unguarded request.
         await invalidateAtom(id, library)

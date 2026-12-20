@@ -7,7 +7,7 @@ import {
   ApiError, VersionCheckUnavailable, allPages, capabilities, connectAtomsRaw, currentAtom, isOfflineError, listAtomsRaw, listConnectionsRaw, requireServerId, searchAtomsRaw,
   updateConnectionStatusRaw, type AtomQuery, type ConnectionQuery,
 } from './transport'
-import { currentLibrary, deleteOnline, notifyMirror, notifyQueued, withLibrary } from './sync'
+import { deleteOnline, notifyMirror, notifyQueued, readScope, withLibrary } from './sync'
 
 export { pingBackend } from './transport'
 export type { AtomQuery, ConnectionQuery } from './transport'
@@ -47,25 +47,16 @@ function paginateConnections(cached: ConnectionResponse[], params: ConnectionQue
   }
 }
 
-// A disabled IDB prevents durable writes, but the online catalogue can still be read.
-// Keep a previously observed scope, including a detected library change.
-async function readScope(): Promise<Mirror | null> {
-  const mirror = await getMirror().catch(() => null)
-  if (mirror?.changed || (!mirror && currentLibrary().changed)) throw new Error('知识库已变更，请核对同步详情')
-  return mirror
-}
-
 export async function searchAtoms(query: string, limit = 20, onMode?: (textOnly: boolean) => void) {
-  const mirror = await readScope()
-  return searchAtomsRaw(query, limit, onMode, mirror?.library ?? currentLibrary().library)
+  const { library } = await readScope()
+  return searchAtomsRaw(query, limit, onMode, library)
 }
 
 export async function selectedAtom(id: number) {
   requireServerId(id)
-  const mirror = await readScope()
+  const { mirror, library } = await readScope()
   try {
-    const library = mirror?.library ?? currentLibrary().library ?? await capabilities()
-    return await currentAtom(id, library)
+    return await currentAtom(id, library ?? await capabilities())
   } catch (error) {
     // A scoped miss is also evidence for the next offline read. Only notify when
     // a cached entry was removed, or the detail view could reload indefinitely.
@@ -100,8 +91,8 @@ async function pageWithDrafts(params: AtomQuery, mirror: Mirror, drafts: AtomRes
 }
 
 export async function listAtoms(params: AtomQuery): Promise<PageResult<AtomResponse>> {
-  const mirror = await readScope()
-  if (!mirror) return listAtomsRaw(params, currentLibrary().library)
+  const { mirror, library } = await readScope()
+  if (!mirror) return listAtomsRaw(params, library)
   const rows = await listMutations()
   try {
     if (rows.some(row => row.state === 'ready' || row.state === 'verify')) {
@@ -136,8 +127,8 @@ export async function deleteAtom(id: number, version: number): Promise<null> {
 
 async function connections(params: ConnectionQuery, atomId?: number): Promise<PageResult<ConnectionResponse>> {
   try {
-    const mirror = await readScope()
-    const page = await listConnectionsRaw(params, atomId, mirror?.library ?? currentLibrary().library)
+    const { library } = await readScope()
+    const page = await listConnectionsRaw(params, atomId, library)
     return { ...page, content: page.content.map(safeConnection) }
   } catch (e) {
     if (!isOfflineError(e) || !(await getMirror()).lastSyncAt) throw e
@@ -184,9 +175,9 @@ export async function updateConnectionStatus(id: number, status: ConnectionStatu
     const edge = checkedEdge(await updateConnectionStatusRaw(id, status, library), status)
     if (edge.id !== id) throw new Error('Unexpected connection id')
     await cacheConnection(edge, library)
-    notifyMirror(false)
+    notifyMirror()
     return edge
-  })
+  }, { requireVersion: true })
 }
 
 export async function connectAtoms(sourceAtomId: number, targetAtomId: number) {
@@ -199,7 +190,7 @@ export async function connectAtoms(sourceAtomId: number, targetAtomId: number) {
       (edge.sourceAtomId === targetAtomId && edge.targetAtomId === sourceAtomId)
     if (!matches || edge.origin !== 'MANUAL') throw new Error('Unexpected connection pair or origin')
     await cacheConnection(edge, library)
-    notifyMirror(false)
+    notifyMirror()
     return edge
-  })
+  }, { requireVersion: true })
 }

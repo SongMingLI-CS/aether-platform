@@ -165,7 +165,142 @@ function versioned(net, win) {
   return stats
 }
 
+// A9. Start with an empty IDB and collide on the same server IDs and version.
+// Count outgoing writes even if the fixture would reject the request itself.
+function scopedRows(net) {
+  net.notes = [note(7), note(8)]
+  net.edges = [{ id: 5, sourceAtomId: 7, targetAtomId: 8, sourceText: 'left', targetText: 'right',
+    similarity: 0.8, status: 'PENDING', origin: 'AUTO', createdAt: note(7).createdAt }]
+}
+
+async function firstReadCollision({ api, db, net, win }, kind) {
+  scopedRows(net)
+  const send = win.fetch
+  let library = libraryId
+  const other = '22223344-1111-4321-8000-123456789012'
+  win.fetch = (url, init) => String(url).includes('/capabilities')
+    ? response({ libraryId: library, epoch: net.epoch, protocolVersion: 1, features: ['atom-create-v1', 'atom-version-v1'] })
+    : send(url, init)
+  const query = { page: 0, size: 10 }
+  const shown = kind === 'status' ? (await api.listConnections(query)).content
+    : kind === 'link' ? (await api.loadGraph(() => true)).atoms
+    : kind === 'detail' ? [await api.selectedAtom(7)] : (await api.listAtoms(query)).content
+  if (kind === 'link' || kind === 'detail') library = other
+  else net.epoch = '2'
+  net.notes = net.notes.map(n => ({ ...n, contentText: 'new library' }))
+  const [result] = await Promise.allSettled([kind === 'status' ? api.updateConnectionStatus(shown[0].id, 'CONFIRMED')
+    : kind === 'link' ? api.connectAtoms(shown[0].id, shown[1].id) : api.deleteAtom(shown[0].id, shown[0].version)])
+  check(result.status === 'rejected' && !net.otherWrites && !net.posts.length && net.notes.length === 2,
+    'first ' + kind + ' reached the wrong scope')
+  check(!(await db.listDeletions()).length, 'wrong scope created a deletion intent')
+}
+
 const cases = {
+  firstDisplayDelete: env => firstReadCollision(env, 'delete'),
+  firstDisplayLink: env => firstReadCollision(env, 'link'),
+  firstDisplayStatus: env => firstReadCollision(env, 'status'),
+  firstDisplayDetail: env => firstReadCollision(env, 'detail'),
+  async firstReadHeadersAndSameScopeWrite({ api, db, win, net }) {
+    scopedRows(net)
+    const send = win.fetch
+    const unscoped = []
+    let probes = 0
+    win.fetch = (url, init) => {
+      if (String(url).includes('/capabilities')) probes++
+      else {
+        const headers = new Headers(init?.headers)
+        if (headers.get('X-Library-Id') !== libraryId || headers.get('X-Library-Epoch') !== '1') unscoped.push(url)
+      }
+      return send(url, init)
+    }
+    const { atoms } = await api.loadGraph(() => true)
+    await api.searchAtoms('synthetic')
+    await api.listAtoms({ page: 0, size: 10 })
+    check(!unscoped.length && probes === 1, 'initial catalogue was not scoped once for all parallel reads')
+    await api.deleteAtom(atoms[0].id, atoms[0].version)
+    check(probes === 2 && net.otherWrites === 1 && net.notes.length === 1 && !(await db.listDeletions()).length,
+      'same-scope versioned delete was not checked once')
+  },
+  async unavailableFirstIdentity({ api, db, win, net }) {
+    scopedRows(net)
+    const send = win.fetch
+    win.fetch = (url, init) => String(url).includes('/capabilities')
+      ? Promise.reject(new win.TypeError('first identity unavailable')) : send(url, init)
+    const [first] = await Promise.allSettled([api.listAtoms({ page: 0, size: 10 })])
+    win.fetch = send
+    net.epoch = '2'
+    const writes = await Promise.allSettled([api.deleteAtom(7, 0), api.connectAtoms(7, 8), api.updateConnectionStatus(5, 'CONFIRMED')])
+    check(first.status === 'rejected' && writes.every(r => r.status === 'rejected') && !net.otherWrites && !(await db.getMirror()).library,
+      'missing display identity became a first write authorization')
+    check((await api.listAtoms({ page: 0, size: 10 })).content.length === 2, 'identity recovery requires a reload')
+  },
+  async firstDisplayNoStorage({ api, win, net, sync }) {
+    scopedRows(net)
+    const open = win.indexedDB.open
+    win.indexedDB.open = () => { throw new win.DOMException('storage disabled', 'SecurityError') }
+    const { atoms, connections } = await api.loadGraph(() => true)
+    check(atoms.length === 2 && connections.length === 1 && (await api.selectedAtom(7)).id === 7, 'lost read-only catalogue')
+    const blocked = await Promise.allSettled([api.deleteAtom(7, 0), api.connectAtoms(7, 8), api.updateConnectionStatus(5, 'IGNORED')])
+    check(blocked.every(r => r.status === 'rejected') && !net.otherWrites, 'write escaped disabled storage')
+    win.indexedDB.open = open
+    net.epoch = '2'
+    await sync.pull()
+    await Promise.allSettled([api.deleteAtom(7, 0), api.connectAtoms(7, 8), api.updateConnectionStatus(5, 'IGNORED')])
+    check(!net.otherWrites && net.notes.length === 2, 'storage recovery rebound old display to a new scope')
+  },
+  async createOnlyCannotMutateDisplayedRows({ api, net, sync }) {
+    scopedRows(net)
+    await sync.pull()
+    net.createOnly = true
+    const attempts = await Promise.allSettled([api.deleteAtom(7, 0), api.connectAtoms(7, 8), api.updateConnectionStatus(5, 'IGNORED')])
+    check(attempts.every(r => r.status === 'rejected') && !net.otherWrites, 'mutation downgraded to create-only protocol')
+  },
+  async deletionCapabilityCannotDowngrade({ api, net, win, sync, db, reopen }) {
+    scopedRows(net)
+    const send = win.fetch
+    deletingServer(net, win)
+    await sync.pull()
+    const shown = (await api.listAtoms({ page: 0, size: 10 })).content[0]
+    win.fetch = send
+    const [result] = await Promise.allSettled([api.deleteAtom(shown.id, shown.version)])
+    check(result.status === 'rejected' && !net.otherWrites && (await db.getAllAtoms()).length === 2 &&
+      !(await db.listDeletions()).length, 'receipt-capable deletion downgraded to an unkeyed request')
+    const other = await reopen()
+    await other.sync.pull()
+    const [retry] = await Promise.allSettled([other.api.deleteAtom(shown.id, shown.version)])
+    check(retry.status === 'rejected' && !net.otherWrites && (await other.db.getAllAtoms()).length === 2,
+      'reopening the page forgot the deletion receipt requirement')
+  },
+  async sameWindowConnectionEvents({ api, net, win, sync, db }) {
+    scopedRows(net)
+    await sync.pull()
+    const send = win.fetch
+    let release
+    const wait = new Promise(resolve => { release = resolve })
+    let started = false
+    win.fetch = async (url, init) => {
+      if (init?.method === 'PATCH') {
+        started = true
+        await wait
+        return response({ ...net.edges[0], status: 'CONFIRMED' })
+      }
+      if (init?.method === 'POST') return response({ ...net.edges[0], origin: 'MANUAL', status: 'CONFIRMED', similarity: 1 })
+      return send(url, init)
+    }
+    const saving = api.updateConnectionStatus(5, 'CONFIRMED')
+    await eventually(() => started, 'connection request not started')
+    // The new view mounts in this same window before the former view resolves.
+    const observations = []
+    win.addEventListener('aether:mirror-updated', () => observations.push(db.getAllConnections()))
+    release()
+    await saving
+    check(observations.length === 1 && (await observations[0])[0]?.status === 'CONFIRMED', 'missing local status commit event')
+    await api.connectAtoms(7, 8)
+    check(observations.length === 2 && (await observations[1])[0]?.origin === 'MANUAL', 'missing local manual-link event')
+    win.fetch = async () => response(null, 503, 50000)
+    await Promise.allSettled([api.connectAtoms(7, 8)])
+    check(observations.length === 2, 'failed write announced as a local commit')
+  },
   async catalogueRecoversWhenFirstContactFails({ sync, net, win, db }) {
     visibility(win)
     const info = versioned(net, win)
