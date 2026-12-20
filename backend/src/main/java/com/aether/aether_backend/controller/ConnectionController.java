@@ -65,7 +65,7 @@ public class ConnectionController {
     @PostMapping("/connections")
     public ResponseEntity<Result<ConnectionResponse>> createManual(
             @Valid @RequestBody ConnectionCreateRequest request, @RequestHeader HttpHeaders headers) {
-        return LibraryRequest.run(headers, operations, () -> {
+        return LibraryRequest.createConnection(headers, operations, () -> {
             ConnectionResponse created = service.createManual(request.sourceAtomId(), request.targetAtomId());
             return ResponseEntity.status(HttpStatus.CREATED).body(Result.ok(created));
         });

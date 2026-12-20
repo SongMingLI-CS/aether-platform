@@ -131,6 +131,14 @@ public class OperationService {
         return action.get();
     }
 
+    // Pair creation takes current reads. Use READ COMMITTED at the outer
+    // boundary to avoid locking empty ranges for unrelated pairs in InnoDB.
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public <T> T inLibraryForConnection(OperationKey.Scope scope, Supplier<T> action) {
+        requireLibrary(scope.libraryId(), scope.epoch());
+        return action.get();
+    }
+
     private void requireLibrary(UUID library, long epoch) {
         // A restore changing the epoch must wait for transactions already admitted to this library.
         List<Integer> rows = jdbc.queryForList("""

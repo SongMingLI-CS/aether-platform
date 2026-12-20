@@ -2,7 +2,9 @@ package com.aether.aether_backend.service;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.LongPredicate;
+import java.util.stream.Stream;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,12 +70,23 @@ public class ConnectionDiscoveryService {
     public void processAtom(long atomId) {
         KnowledgeAtom atom = atomRepository.findById(atomId).orElse(null);
         if (atom == null) return;
+        Long version = atom.getVersion();
         float[] vector = embed(atom);
         if (!index(atomId, vector)) return;
         // External embedding, index and search I/O must not extend the write
         // transaction. Publish the inserted suggestions and revision together.
         List<ScoredAtom> hits = search(vector);
-        maintenance.executeWithoutResult(tx -> saveSuggestions(atomId, hits, id -> true));
+        if (hits.isEmpty()) return;
+        var ids = Stream.concat(Stream.of(atomId), hits.stream().map(ScoredAtom::atomId))
+                .distinct().sorted().toList();
+        maintenance.executeWithoutResult(tx -> {
+            var locked = atomRepository.lockVisibleEndpoints(ids);
+            if (locked.stream().noneMatch(row -> row.id() == atomId
+                    && Objects.equals(row.version(), version))) return;
+            var visible = new HashSet<Long>();
+            locked.forEach(row -> visible.add(row.id()));
+            saveSuggestions(atomId, hits, visible::contains);
+        });
     }
 
     float[] embed(KnowledgeAtom atom) {

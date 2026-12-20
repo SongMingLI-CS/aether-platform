@@ -1,6 +1,7 @@
 package com.aether.aether_backend;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -18,15 +19,20 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.aether.aether_backend.common.config.EmbeddingIndexInitializer;
+import com.aether.aether_backend.common.exception.BusinessException;
+import com.aether.aether_backend.common.exception.ErrorCode;
+import com.aether.aether_backend.domain.ConnectionOrigin;
 import com.aether.aether_backend.domain.ContentType;
 import com.aether.aether_backend.dto.AtomCreateRequest;
 import com.aether.aether_backend.dto.AtomUpdateRequest;
+import com.aether.aether_backend.dto.OperationKey;
 import com.aether.aether_backend.service.OperationService;
 import com.aether.aether_backend.service.ConnectionDiscoveryService;
 import com.aether.aether_backend.service.DiscoveryWorker;
@@ -476,6 +482,249 @@ class DiscoveryWorkIntegrationTest {
         assertThat(count(recent)).isOne();
         assertThat(worker.runOne()).isTrue();
         assertThat(pairs.findByAtomPair(prior, recent)).isPresent();
+    }
+
+    private TransactionTemplate snapshot() {
+        var tx = new TransactionTemplate(transactions);
+        tx.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        return tx;
+    }
+
+    private TransactionTemplate independent() {
+        var tx = new TransactionTemplate(transactions);
+        tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        return tx;
+    }
+
+    @Test
+    void repeatingAManualPairDoesNotInvalidateEveryReaderButRevivalStillDoes() {
+        long a = create("manual endpoint A");
+        long b = create("manual endpoint B");
+        long previous = catalogueVersion();
+        var created = connections.createManual(b, a);
+        assertThat(catalogueVersion()).isEqualTo(previous + 1);
+        var repeated = connections.createManual(a, b);
+        assertThat(repeated.id()).isEqualTo(created.id());
+        assertThat(repeated.origin()).isEqualTo(ConnectionOrigin.MANUAL);
+        assertThat(catalogueVersion()).isEqualTo(previous + 1);
+        connections.updateStatus(created.id(), ConnectionStatus.IGNORED);
+        assertThat(catalogueVersion()).isEqualTo(previous + 2);
+        var revived = connections.createManual(b, a);
+        assertThat(revived.id()).isEqualTo(created.id());
+        assertThat(revived.status()).isEqualTo(ConnectionStatus.CONFIRMED);
+        assertThat(catalogueVersion()).isEqualTo(previous + 3);
+        assertThat(pairs.count()).isOne();
+    }
+
+    @Test
+    void firstSnapshotCannotHideAConcurrentManualPairOrItsUpdatedEndpoint() {
+        long a = create("old title A");
+        long b = create("title B");
+        long previous = catalogueVersion();
+        snapshot().executeWithoutResult(outer -> {
+            assertThat(pairs.findByAtomPair(a, b)).isEmpty();
+            assertThat(atoms.getById(a).getContentText()).isEqualTo("old title A");
+            var committed = independent().execute(inner -> {
+                atoms.update(a, new AtomUpdateRequest("new title A", null), 0L);
+                return connections.createManual(a, b);
+            });
+            var replay = connections.createManual(b, a);
+            assertThat(replay.id()).isEqualTo(committed.id());
+            assertThat(replay.sourceText()).isEqualTo("new title A");
+        });
+        assertThat(catalogueVersion()).isEqualTo(previous + 1);
+        assertThat(pairs.count()).isOne();
+    }
+
+    @Test
+    void aManualRequestAdoptsTheSuggestionCommittedAfterItsFirstRead() {
+        String text = "shared synthetic note for concurrent discovery";
+        long a = create(text);
+        long b = create(text);
+        maintenance.processAtom(a);
+        long previous = catalogueVersion();
+        snapshot().executeWithoutResult(outer -> {
+            assertThat(pairs.findByAtomPair(a, b)).isEmpty();
+            Long suggested = independent().execute(inner -> {
+                maintenance.processAtom(b);
+                var pair = pairs.findByAtomPair(a, b).orElseThrow();
+                assertThat(pair.getOrigin()).isEqualTo(ConnectionOrigin.AUTO);
+                return pair.getId();
+            });
+            var adopted = connections.createManual(b, a);
+            assertThat(adopted.id()).isEqualTo(suggested);
+            assertThat(adopted.status()).isEqualTo(ConnectionStatus.CONFIRMED);
+            assertThat(adopted.origin()).isEqualTo(ConnectionOrigin.MANUAL);
+            assertThat(adopted.similarity()).isEqualTo(1.0);
+        });
+        assertThat(catalogueVersion()).isEqualTo(previous + 2);
+        assertThat(pairs.count()).isOne();
+    }
+
+    @Test
+    void aStaleViewCannotLinkOrReviewADeletedEndpoint() {
+        long a = create("visible source");
+        long b = create("removed target");
+        long c = create("another source");
+        var existing = connections.createManual(a, b);
+        long previous = catalogueVersion();
+        assertThatThrownBy(() -> snapshot().executeWithoutResult(outer -> {
+            assertThat(atoms.getById(b).getId()).isEqualTo(b);
+            independent().executeWithoutResult(inner -> atoms.delete(b, 0L));
+            connections.createManual(c, b);
+        })).isInstanceOfSatisfying(BusinessException.class,
+                error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.RESOURCE_NOT_FOUND));
+        assertThat(pairs.findByAtomPair(b, c)).isEmpty();
+        var visible = connections.createManual(a, c);
+        assertThatThrownBy(() -> snapshot().executeWithoutResult(outer -> {
+            assertThat(atoms.getById(a).getId()).isEqualTo(a);
+            independent().executeWithoutResult(inner -> atoms.delete(a, 0L));
+            connections.updateStatus(visible.id(), ConnectionStatus.IGNORED);
+        })).isInstanceOfSatisfying(BusinessException.class,
+                error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.RESOURCE_NOT_FOUND));
+        assertThat(pairs.findById(existing.id()).orElseThrow().getStatus()).isEqualTo(ConnectionStatus.CONFIRMED);
+        assertThat(pairs.findById(visible.id()).orElseThrow().getStatus()).isEqualTo(ConnectionStatus.CONFIRMED);
+        assertThat(catalogueVersion()).isEqualTo(previous + 3);
+    }
+
+    @Test
+    void staleFeedbackCannotRestoreAutomaticMetadataAfterAConcurrentManualDecision() {
+        String text = "synthetic shared candidate for review";
+        long a = create(text);
+        long b = create(text);
+        maintenance.processAtom(a);
+        maintenance.processAtom(b);
+        long previous = catalogueVersion();
+        snapshot().executeWithoutResult(outer -> {
+            var before = pairs.findByAtomPair(a, b).orElseThrow();
+            assertThat(before.getOrigin()).isEqualTo(ConnectionOrigin.AUTO);
+            independent().executeWithoutResult(inner -> connections.createManual(b, a));
+            var result = connections.updateStatus(before.getId(), ConnectionStatus.IGNORED);
+            assertThat(result.origin()).isEqualTo(ConnectionOrigin.MANUAL);
+            assertThat(result.status()).isEqualTo(ConnectionStatus.IGNORED);
+        });
+        var current = pairs.findByAtomPair(a, b).orElseThrow();
+        assertThat(current.getOrigin()).isEqualTo(ConnectionOrigin.MANUAL);
+        assertThat(current.getStatus()).isEqualTo(ConnectionStatus.IGNORED);
+        assertThat(catalogueVersion()).isEqualTo(previous + 2);
+    }
+
+    @Test
+    void concurrentReversedRequestsCommitOnePairAndOneRevision() throws Exception {
+        long a = create("concurrent source");
+        long b = create("concurrent target");
+        long previous = catalogueVersion();
+        var start = new CompletableFuture<Void>();
+        var ids = new ArrayList<CompletableFuture<Long>>();
+        for (int i = 0; i < 6; i++) {
+            boolean reverse = i % 2 == 0;
+            ids.add(start.thenApplyAsync(unused ->
+                    connections.createManual(reverse ? b : a, reverse ? a : b).id()));
+        }
+        start.complete(null);
+        CompletableFuture.allOf(ids.toArray(CompletableFuture[]::new)).get(20, TimeUnit.SECONDS);
+        var stored = pairs.findByAtomPair(a, b).orElseThrow();
+        assertThat(ids.stream().map(CompletableFuture::join).distinct().toList()).containsExactly(stored.getId());
+        assertThat(pairs.count()).isOne();
+        assertThat(catalogueVersion()).isEqualTo(previous + 1);
+    }
+
+    @Test
+    void independentPairsInAnEmptyTableCanBeInsertedConcurrently() throws Exception {
+        long a = create("A first");
+        long b = create("A second");
+        long c = create("B first");
+        long d = create("B second");
+        long previous = catalogueVersion();
+        var caps = operations.capabilities();
+        var scope = OperationKey.scope(caps.libraryId(), caps.epoch());
+        var start = new CompletableFuture<Void>();
+        var first = start.thenApplyAsync(unused -> operations.inLibraryForConnection(scope,
+                () -> connections.createManual(a, b)));
+        var second = start.thenApplyAsync(unused -> operations.inLibraryForConnection(scope,
+                () -> connections.createManual(d, c)));
+        start.complete(null);
+        CompletableFuture.allOf(first, second).get(20, TimeUnit.SECONDS);
+        assertThat(first.join().id()).isNotEqualTo(second.join().id());
+        assertThat(pairs.count()).isEqualTo(2);
+        assertThat(catalogueVersion()).isEqualTo(previous + 2);
+        var wrong = OperationKey.scope(caps.libraryId(),
+                Long.toString(Long.parseLong(caps.epoch()) + 1));
+        assertThatThrownBy(() -> operations.inLibraryForConnection(wrong, () -> connections.createManual(a, c)))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.LIBRARY_CHANGED));
+        assertThat(pairs.count()).isEqualTo(2);
+    }
+
+    @Test
+    void maintenanceMustRecheckSourceVersionAfterTheRemoteSearch() {
+        String text = "maintenance search interrupted by a newer edit";
+        long a = create(text);
+        long b = create(text);
+        maintenance.processAtom(a);
+        org.mockito.Mockito.doAnswer(call -> {
+            Object result = call.callRealMethod();
+            atoms.update(b, new AtomUpdateRequest("replacement with unrelated words", null), 0L);
+            return result;
+        }).when(index).search(org.mockito.ArgumentMatchers.any(float[].class), org.mockito.ArgumentMatchers.anyInt());
+        long previous = catalogueVersion();
+        maintenance.processAtom(b);
+        assertThat(pairs.findByAtomPair(a, b)).isEmpty();
+        assertThat(catalogueVersion()).isEqualTo(previous + 1);
+        assertThat(count(b)).isOne();
+    }
+
+    @Test
+    void staleFeedbackAfterTextChangeCannotBringBackARetiredSuggestion() {
+        String text = "retired proposal for prior content";
+        long a = create(text);
+        long b = create(text);
+        maintenance.processAtom(a);
+        maintenance.processAtom(b);
+        long previous = catalogueVersion();
+        assertThatThrownBy(() -> snapshot().executeWithoutResult(outer -> {
+            long id = pairs.findByAtomPair(a, b).orElseThrow().getId();
+            independent().executeWithoutResult(inner ->
+                    atoms.update(b, new AtomUpdateRequest("edited after suggestion", null), 0L));
+            connections.updateStatus(id, ConnectionStatus.CONFIRMED);
+        })).isInstanceOfSatisfying(BusinessException.class,
+                error -> assertThat(error.getErrorCode()).isEqualTo(ErrorCode.RESOURCE_NOT_FOUND));
+        assertThat(pairs.findByAtomPair(a, b)).isEmpty();
+        assertThat(catalogueVersion()).isEqualTo(previous + 1);
+    }
+
+    @Test
+    void aDelayedDiscoveryMustRespectAManualPairCommittedDuringSearch() throws Exception {
+        String text = "real worker overlaps an explicit action";
+        long a = create(text);
+        long b = create(text);
+        assertThat(worker.runOne()).isTrue();
+        var searched = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            Object result = call.callRealMethod();
+            searched.countDown();
+            if (!release.await(20, TimeUnit.SECONDS)) throw new AssertionError("manual action stalled");
+            return result;
+        }).when(index).search(org.mockito.ArgumentMatchers.any(float[].class), org.mockito.ArgumentMatchers.anyInt());
+
+        long previous = catalogueVersion();
+        var search = CompletableFuture.supplyAsync(worker::runOne);
+        long manual;
+        try {
+            assertThat(searched.await(15, TimeUnit.SECONDS)).isTrue();
+            manual = connections.createManual(b, a).id();
+        } finally {
+            release.countDown();
+            assertThat(search.get(15, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(count(a) + count(b)).isZero();
+        assertThat(pairs.count()).isOne();
+        var retained = pairs.findByAtomPair(a, b).orElseThrow();
+        assertThat(retained.getId()).isEqualTo(manual);
+        assertThat(retained.getOrigin()).isEqualTo(ConnectionOrigin.MANUAL);
+        assertThat(retained.getStatus()).isEqualTo(ConnectionStatus.CONFIRMED);
+        assertThat(catalogueVersion()).isEqualTo(previous + 1);
     }
 
     private long catalogueVersion() {

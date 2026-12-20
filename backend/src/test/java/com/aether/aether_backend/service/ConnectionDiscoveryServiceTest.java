@@ -27,6 +27,7 @@ import com.aether.aether_backend.domain.KnowledgeAtom;
 import com.aether.aether_backend.domain.KnowledgeConnection;
 import com.aether.aether_backend.domain.event.ConnectionDiscoveredEvent;
 import com.aether.aether_backend.repository.KnowledgeAtomRepository;
+import com.aether.aether_backend.repository.KnowledgeAtomRepository.LockedEndpoint;
 import com.aether.aether_backend.repository.KnowledgeConnectionRepository;
 import com.aether.aether_backend.service.embedding.EmbeddingClient;
 import com.aether.aether_backend.service.vectorstore.ScoredAtom;
@@ -60,6 +61,12 @@ class ConnectionDiscoveryServiceTest {
         ReflectionTestUtils.setField(discoveryService, "topK", 5);
     }
 
+    private void lockEndpoints(Long... ids) {
+        var keys = List.of(ids);
+        when(atomRepository.lockVisibleEndpoints(keys)).thenReturn(keys.stream()
+                .map(id -> new LockedEndpoint(id, null, "synthetic")).toList());
+    }
+
     @Test
     void shortEditRemovesTheOldPointAndDoesNotDiscoverUnrelatedNotes() {
         KnowledgeAtom atom = new KnowledgeAtom.Builder("索引", ContentType.TEXT).build();
@@ -73,6 +80,7 @@ class ConnectionDiscoveryServiceTest {
 
     @Test
     void processAtom_indexesAtomAndCreatesConnectionForCloseHits() {
+        lockEndpoints(1L, 2L, 3L);
         KnowledgeAtom atom = new KnowledgeAtom.Builder("new note", ContentType.TEXT).build();
         atom.setId(2L);
         when(atomRepository.findById(2L)).thenReturn(Optional.of(atom));
@@ -100,6 +108,7 @@ class ConnectionDiscoveryServiceTest {
 
     @Test
     void processAtom_normalizesPairOrderToMinMax() {
+        lockEndpoints(1L, 2L);
         KnowledgeAtom atom = new KnowledgeAtom.Builder("new note", ContentType.TEXT).build();
         atom.setId(1L);
         when(atomRepository.findById(1L)).thenReturn(Optional.of(atom));
@@ -116,6 +125,7 @@ class ConnectionDiscoveryServiceTest {
 
     @Test
     void processAtom_skipsSelfAndSubThresholdHits() {
+        lockEndpoints(1L, 2L);
         KnowledgeAtom atom = new KnowledgeAtom.Builder("new note", ContentType.TEXT).build();
         atom.setId(1L);
         when(atomRepository.findById(1L)).thenReturn(Optional.of(atom));
@@ -130,6 +140,7 @@ class ConnectionDiscoveryServiceTest {
 
     @Test
     void processAtom_skipsAlreadyExistingPair() {
+        lockEndpoints(1L, 2L);
         KnowledgeAtom atom = new KnowledgeAtom.Builder("new note", ContentType.TEXT).build();
         atom.setId(2L);
         when(atomRepository.findById(2L)).thenReturn(Optional.of(atom));
@@ -147,6 +158,7 @@ class ConnectionDiscoveryServiceTest {
 
     @Test
     void processAtom_skipsDeletedHit() {
+        lockEndpoints(1L, 2L);
         KnowledgeAtom atom = new KnowledgeAtom.Builder("new note", ContentType.TEXT).build();
         atom.setId(1L);
         when(atomRepository.findById(1L)).thenReturn(Optional.of(atom));
@@ -176,6 +188,7 @@ class ConnectionDiscoveryServiceTest {
     }
     @Test
     void selfDoesNotConsumeTheOnlyResultAndProvidersCannotExceedTheConfiguredLimit() {
+        lockEndpoints(1L, 2L);
         ReflectionTestUtils.setField(discoveryService, "topK", 1);
         var atom = new KnowledgeAtom.Builder("current source note", ContentType.TEXT).build();
         atom.setId(1L);

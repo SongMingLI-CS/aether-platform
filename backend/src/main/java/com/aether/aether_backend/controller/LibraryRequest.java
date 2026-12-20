@@ -14,14 +14,22 @@ final class LibraryRequest {
     private LibraryRequest() {}
 
     static <T> T run(HttpHeaders headers, OperationService operations, Supplier<T> action) {
+        OperationKey.Scope scope = scope(headers);
+        return scope == null ? action.get() : operations.inLibrary(scope, action);
+    }
+
+    static <T> T createConnection(HttpHeaders headers, OperationService operations, Supplier<T> action) {
+        OperationKey.Scope scope = scope(headers);
+        return scope == null ? action.get() : operations.inLibraryForConnection(scope, action);
+    }
+
+    private static OperationKey.Scope scope(HttpHeaders headers) {
         if (headers.containsKey("Idempotency-Key")) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "该接口尚不支持幂等重放");
         }
         String library = single(headers, "X-Library-Id");
         String epoch = single(headers, "X-Library-Epoch");
-        return library == null && epoch == null
-                ? action.get()
-                : operations.inLibrary(OperationKey.scope(library, epoch), action);
+        return library == null && epoch == null ? null : OperationKey.scope(library, epoch);
     }
 
     static OperationKey deleteKey(HttpHeaders headers) {
