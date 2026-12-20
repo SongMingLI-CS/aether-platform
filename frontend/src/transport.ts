@@ -303,11 +303,13 @@ export async function allPages<T extends { id: number }>(
   }
 }
 
-export async function fetchMirror(library: Library) {
+export async function fetchMirror(library: Library, isCurrent = () => true) {
+  let active = true
+  const keepReading = () => active && isCurrent()
   const [atoms, edges] = await Promise.all([
-    allPages(params => listAtomsRaw(params, library)),
-    allPages(params => listConnectionsRaw(params, undefined, library)),
-  ])
+    allPages(params => listAtomsRaw(params, library), keepReading),
+    allPages(params => listConnectionsRaw(params, undefined, library), keepReading),
+  ]).finally(() => { active = false })
   for (const atom of atoms) validateAtom(atom)
   for (const edge of edges) {
     requireServerId(edge.sourceAtomId)

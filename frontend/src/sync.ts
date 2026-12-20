@@ -94,22 +94,26 @@ async function inspectLibrary(requireVersion = false) {
 // A window can display IDs from exactly one library and epoch. A later IDB
 // replacement must not authorize an old confirmation dialog in a new library.
 let displayed: Library | null | undefined
-let opening: Promise<Mirror> | undefined
+let opening: Promise<{ caps: Capabilities; mirror: Mirror }> | undefined
 
 export async function readScope() {
+  let initial: Capabilities | undefined
   let mirror = await getMirror().catch(() => null)
   if (mirror?.changed || (!mirror && libraryChanged)) throw new Error('知识库已变更，请核对同步详情')
   if (mirror && !mirror.library) {
-    // Coalesce the graph's two parallel first reads. Never send a scope-free
-    // page request that could later be treated as a writable selection.
-    opening ??= inspectLibrary().then(() => getMirror()).finally(() => { opening = undefined })
-    mirror = await opening
+    // Coalesce simultaneous first reads. The graph can reuse this handshake
+    // as the opening revision for its two scoped page streams.
+    opening ??= inspectLibrary().then(async caps => ({ caps, mirror: await getMirror() }))
+      .finally(() => { opening = undefined })
+    const result = await opening
+    mirror = result.mirror
+    initial = result.caps
     if (!mirror.library || mirror.changed) throw new Error('请先核对知识库')
   }
   const library = mirror?.library ?? displayed ?? snapshot.library
   if (displayed === undefined) displayed = library
   if (displayed && !sameLibrary(displayed, library)) throw new Error('知识库已变更，请重新打开页面')
-  return { mirror, library }
+  return { mirror, library, initial }
 }
 
 export function withLibrary<T>(fn: (library: Library, supportsDeleteReceipt: boolean) => Promise<T>, options?: { requireVersion: boolean }): Promise<T> {

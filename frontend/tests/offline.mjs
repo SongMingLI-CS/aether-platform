@@ -55,13 +55,14 @@ function service() {
       return response(null, 400, 40000)
     }
     if (path === 'atoms/search') { state.searches++; return response([]) }
-    if (path === 'atoms') {
+    if (path === 'atoms' || path === 'connections') {
+      if (path === 'connections' && state.broken) return response(null, 503, 50000)
+      const rows = path === 'atoms' ? state.notes : state.edges
       const params = new URL(url, location.href).searchParams
       const pageNo = Number(params.get('page'))
       const size = Number(params.get('size') ?? '100')
-      return response({ ...page(state.notes), content: state.notes.slice(pageNo * size, (pageNo + 1) * size), page: pageNo, size })
+      return response({ ...page(rows), content: rows.slice(pageNo * size, (pageNo + 1) * size), page: pageNo, size })
     }
-    if (path === 'connections') return state.broken ? response(null, 503, 50000) : response(page(state.edges))
     const atom = state.notes.find(a => path === 'atoms/' + a.id)
     return atom ? response(atom) : response(null, 404, 40400)
   }
@@ -195,7 +196,139 @@ async function firstReadCollision({ api, db, net, win }, kind) {
   check(!(await db.listDeletions()).length, 'wrong scope created a deletion intent')
 }
 
+// More than one page in each stream, with every edge pointing at a visible atom.
+function graphRows(net, prefix = 'old') {
+  scopedRows(net)
+  net.notes = Array.from({ length: 102 }, (_, i) => ({ ...note(102 - i), contentText: prefix + (102 - i) }))
+  net.edges = Array.from({ length: 101 }, (_, i) => ({
+    ...net.edges[0], id: i + 1, sourceAtomId: 1, targetAtomId: i + 2,
+    sourceText: prefix + '1', targetText: prefix + (i + 2),
+  }))
+}
+
+async function tornGraph({ api, net, win }, change) {
+  const stats = versioned(net, win)
+  graphRows(net)
+  const send = win.fetch
+  let changed = false
+  win.fetch = async (url, init) => {
+    const result = await send(url, init)
+    if (!changed && String(url).includes('/atoms?page=0')) {
+      changed = true
+      if (change === 'epoch') net.epoch = '2'
+      else if (change === 'downgrade') stats.legacy = true
+      else {
+        stats.stamp = '9007199254740993'
+        net.notes[0] = { ...note(103), contentText: 'new103' }
+        net.edges.at(-1).targetAtomId = 103
+        net.edges.at(-1).targetText = 'new103'
+      }
+    }
+    return result
+  }
+  const [read] = await Promise.allSettled([api.loadGraph(() => true)])
+  check(changed && read.status === 'rejected', 'published a mixed graph after ' + change)
+  check(!net.posts.length && !net.otherWrites, 'read caused a write')
+}
+
 const cases = {
+  graphSameTotal: env => tornGraph(env, 'equal-size replacement'),
+  graphChangedEpoch: env => tornGraph(env, 'epoch'),
+  graphProtocolChanged: env => tornGraph(env, 'downgrade'),
+  async graphMirrorHit({ api, sync, net, win, db }) {
+    graphRows(net)
+    const stats = versioned(net, win)
+    await sync.pull()
+    const send = win.fetch
+    const paths = []
+    win.fetch = (url, init) => { paths.push(String(url)); return send(url, init) }
+    const local = await db.queueAtom(sample)
+    const result = await api.loadGraph(() => true)
+    check(result.atoms.length === 103 && result.atoms[0].id === local.id && result.connections.length === 101,
+      'incomplete cached graph or missing draft')
+    check(paths.every(url => url.includes('/capabilities')) && paths.length <= 1, 'mirror hit redownloaded catalogue pages')
+    check(result.connections.every(e => e.reason === '内容语义相近，疑似相关'), 'graph reason not sanitized')
+    check(!net.posts.length && !net.otherWrites && stats.reads === 2, 'graph read changed outbox or downloaded notes')
+  },
+  async graphSecondPageOffline({ api, sync, net, win }) {
+    const stats = versioned(net, win)
+    graphRows(net)
+    await sync.pull()
+    graphRows(net, 'new')
+    stats.stamp = '9007199254740993'
+    const send = win.fetch
+    let fault = false
+    win.fetch = (url, init) => {
+      if (String(url).includes('/atoms?page=1')) {
+        fault = true
+        throw new win.TypeError('second page disconnected')
+      }
+      return send(url, init)
+    }
+    const graph = await api.loadGraph(() => true)
+    check(fault && graph.atoms.length === 102 && graph.connections.length === 101, 'incomplete fallback')
+    check(graph.atoms.every(n => n.contentText === 'old' + n.id) &&
+      graph.connections.every(e => e.sourceText === 'old1'), 'network and cached pages were mixed')
+  },
+  async graphDeletionsAndCreates({ api, net, db, win, sync }) {
+    scopedRows(net)
+    versioned(net, win)
+    await sync.pull()
+    const { library } = await db.getMirror()
+    await db.beginDeletion(7, 0, library)
+    const local = await db.queueAtom(sample)
+    const [pending] = await db.listMutations()
+    await db.transition(pending, 'verify')
+    net.notes.unshift(note(9))
+    net.edges.push({ ...net.edges[0], id: 6, sourceAtomId: 9 })
+    const graph = await api.loadGraph(() => true)
+    check(graph.atoms.map(n => n.id).join() === local.id + ',8' && !graph.connections.length,
+      'unresolved deletion or unverified server copy exposed')
+    check(!net.posts.length && !net.otherWrites && !net.lookups, 'graph replayed an intent')
+  },
+  async graphNoStorageStillConsistent({ api, win, net }) {
+    win.indexedDB.open = () => { throw new win.DOMException('disabled', 'SecurityError') }
+    const stats = versioned(net, win)
+    graphRows(net)
+    const sent = win.fetch
+    let pages = 0
+    win.fetch = (url, init) => {
+      if (!String(url).includes('/capabilities')) {
+        pages++
+        const headers = new Headers(init?.headers)
+        check(headers.get('X-Library-Id') === libraryId && headers.get('X-Library-Epoch') === '1', 'unscoped graph page')
+      }
+      return sent(url, init)
+    }
+    const result = await api.loadGraph(() => true)
+    check(stats.probes === 2 && pages === 4 && result.atoms.length === 102 && result.connections.length === 101,
+      'read-only snapshot did not use both revision checks')
+  },
+  async graphRejectsDanglingEdges({ net, api, win }) {
+    scopedRows(net)
+    versioned(net, win)
+    net.edges[0].sourceAtomId = 999
+    const [result] = await Promise.allSettled([api.loadGraph(() => true)])
+    check(result.status === 'rejected', 'dangling edge was published')
+  },
+  async graphCancelWithCache({ api, sync, net, win }) {
+    const stats = versioned(net, win)
+    graphRows(net)
+    await sync.pull()
+    stats.stamp = '9007199254740993'
+    const send = win.fetch
+    let current = true
+    win.fetch = (url, init) => {
+      if (String(url).includes('/atoms?page=1')) {
+        current = false
+        throw new win.TypeError('no longer on graph screen')
+      }
+      return send(url, init)
+    }
+    const [result] = await Promise.allSettled([api.loadGraph(() => current)])
+    check(!current && result.status === 'rejected' && result.reason.name === 'AbortError',
+      'superseded view fell back to disk')
+  },
   firstDisplayDelete: env => firstReadCollision(env, 'delete'),
   firstDisplayLink: env => firstReadCollision(env, 'link'),
   firstDisplayStatus: env => firstReadCollision(env, 'status'),

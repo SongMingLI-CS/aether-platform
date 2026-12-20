@@ -323,33 +323,63 @@ export async function replaceMirror(base: Mirror, notes: AtomResponse[], edges: 
   })
 }
 
-export async function getAllAtoms(): Promise<AtomResponse[]> {
-  return transact('readonly', async ({ meta, atoms, outbox }) => {
-    const current = await mirror(meta)
-    if (current.changed) return []
-    const rows = await request(outbox.getAll()) as LocalMutation[]
-    const visible = new Set(rows.flatMap(row => row.state === 'ready' || row.state === 'verify' ? [row.payload.tempId] : []))
-    const all = await request(atoms.getAll()) as AtomResponse[]
-    // Before the first complete pull, show only rows confirmed for this library.
-    // In particular, never expose unscoped positive IDs left over from v1.
-    const acknowledged = new Set<number>()
-    if (current.library && !current.lastSyncAt) {
-      const entries = await request(meta.getAll(IDBKeyRange.bound('ack:', 'ack;')))
-      for (const entry of entries) {
-        if (sameLibrary(entry.value, current.library)) acknowledged.add(Number(entry.key.slice(4)))
-      }
+async function visibleAtoms({ atoms, meta }: Stores, current: Mirror, rows: LocalMutation[]) {
+  const visible = new Set(rows.flatMap(row => (row.state === 'ready' || row.state === 'verify') &&
+    sameLibrary(row.library, current.library) ? [row.payload.tempId] : []))
+  const all = await request(atoms.getAll()) as AtomResponse[]
+  // Before the first complete pull, show only rows confirmed for this library.
+  // In particular, never expose unscoped positive IDs left over from v1.
+  const acknowledged = new Set<number>()
+  if (current.library && !current.lastSyncAt) {
+    const entries = await request(meta.getAll(IDBKeyRange.bound('ack:', 'ack;')))
+    for (const entry of entries) {
+      if (sameLibrary(entry.value, current.library)) acknowledged.add(Number(entry.key.slice(4)))
     }
-    return all.filter(a => a.id < 0 ? visible.has(a.id) : !!current.library && (!!current.lastSyncAt || acknowledged.has(a.id)))
-      .sort((a, b) => a.id < 0 || b.id < 0 ? a.id - b.id : b.id - a.id)
+  }
+  return all.filter(a => a.id < 0 ? visible.has(a.id) : !!current.library && (!!current.lastSyncAt || acknowledged.has(a.id)))
+    .sort((a, b) => a.id < 0 || b.id < 0 ? a.id - b.id : b.id - a.id)
+}
+
+async function visibleEdges({ connections }: Stores, current: Mirror) {
+  if (current.changed || !current.lastSyncAt) return []
+  const rows = await request(connections.getAll()) as ConnectionResponse[]
+  return rows.map(safeConnection).sort((a, b) => b.similarity - a.similarity || b.id - a.id)
+}
+
+export async function getAllAtoms(): Promise<AtomResponse[]> {
+  return transact('readonly', async stores => {
+    const current = await mirror(stores.meta)
+    if (current.changed) return []
+    return visibleAtoms(stores, current, await request(stores.outbox.getAll()))
   })
 }
 
 export async function getAllConnections(): Promise<ConnectionResponse[]> {
-  return transact('readonly', async ({ meta, connections }) => {
-    const current = await mirror(meta)
-    if (current.changed || !current.lastSyncAt) return []
-    const rows = await request(connections.getAll()) as ConnectionResponse[]
-    return rows.map(safeConnection).sort((a, b) => b.similarity - a.similarity || b.id - a.id)
+  return transact('readonly', async stores => visibleEdges(stores, await mirror(stores.meta)))
+}
+
+// Read both streams and their visibility rules in one transaction. A pending
+// operation can mask either an endpoint or a server copy of a local draft.
+export function graphSnapshot(library: Library, revision?: string, mode: 'lookup' | 'offline' | 'finish' = 'lookup') {
+  return transact('readonly', async stores => {
+    const current = await mirror(stores.meta)
+    if (current.changed || !sameLibrary(library, current.library)) throw new Error('知识库已变更，请重新打开页面')
+    const rows = await request(stores.outbox.getAll()) as LocalMutation[]
+    const pending = rows.some(row => row.state === 'verify') || (await deletionRows(stores.meta)).length > 0
+    const matches = current.lastSyncAt && revision !== undefined && revision === current.catalogueRevision
+    if (mode !== 'offline' && !pending && !matches) {
+      if (mode === 'lookup') return { drafts: [] }
+      // Only unsent drafts may be prepended to an online snapshot.
+      const drafts = rows.flatMap(row => row.state === 'ready' && sameLibrary(row.library, library)
+        ? [row.payload.tempId] : [])
+      const values: AtomResponse[] = await Promise.all(drafts.map(id => request(stores.atoms.get(id))))
+      if (values.some(draft => !draft || draft.id >= 0)) throw new Error('请先核对本地草稿')
+      return { drafts: values.sort((a, b) => a.id - b.id) }
+    }
+    const atoms = await visibleAtoms(stores, current, rows)
+    if (!current.lastSyncAt && !atoms.length && !pending) throw new Error('尚无可用的离线图谱')
+    const connections = await visibleEdges(stores, current)
+    return { graph: { atoms, connections } }
   })
 }
 

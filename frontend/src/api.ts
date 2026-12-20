@@ -1,10 +1,10 @@
 import type { AtomResponse, ConnectionResponse, ConnectionStatus, PageResult } from './types'
 import {
   cacheConnection, getAllAtoms, getAllConnections, getMirror, invalidateAtom, listMutations,
-  queueAtom, safeConnection, type Draft, type Mirror,
+  graphSnapshot, queueAtom, safeConnection, sameLibrary, type Draft, type Mirror,
 } from './localdb'
 import {
-  ApiError, VersionCheckUnavailable, allPages, capabilities, connectAtomsRaw, currentAtom, isOfflineError, listAtomsRaw, listConnectionsRaw, requireServerId, searchAtomsRaw,
+  ApiError, VersionCheckUnavailable, capabilities, fetchMirror, readCapabilities, connectAtomsRaw, currentAtom, isOfflineError, listAtomsRaw, listConnectionsRaw, requireServerId, searchAtomsRaw,
   updateConnectionStatusRaw, type AtomQuery, type ConnectionQuery,
 } from './transport'
 import { deleteOnline, notifyMirror, notifyQueued, readScope, withLibrary } from './sync'
@@ -142,13 +142,48 @@ export function listConnections(params: ConnectionQuery) {
   return connections(params)
 }
 
-// One page per stream at a time. A stale or torn read must not replace the graph.
+// A graph belongs to one scope and one revision. Never fall back separately
+// for a page or an edge stream after part of the graph has already arrived.
 export async function loadGraph(isCurrent: () => boolean) {
-  const [atoms, connections] = await Promise.all([
-    allPages(listAtoms, isCurrent, true),
-    allPages(listConnections, isCurrent),
-  ])
-  return { atoms, connections }
+  const checkView = () => {
+    if (!isCurrent()) throw new DOMException('View changed', 'AbortError')
+  }
+  checkView()
+  const { mirror, library, initial } = await readScope()
+  checkView()
+  try {
+    const before = initial ?? await readCapabilities()
+    checkView()
+    if (library && !sameLibrary(library, before.library)) throw new Error('知识库已变更，请核对同步详情')
+    const cached = mirror && await graphSnapshot(before.library, before.catalogueRevision)
+    checkView()
+    if (cached?.graph) return cached.graph
+
+    const { atoms, edges } = await fetchMirror(before.library, isCurrent)
+    checkView()
+    if (before.catalogueRevision !== undefined) {
+      const after = await readCapabilities()
+      checkView()
+      if (!sameLibrary(before.library, after.library) || before.catalogueRevision !== after.catalogueRevision) {
+        throw new Error('图谱加载期间数据已变化，请刷新')
+      }
+    }
+    const ids = new Set(atoms.map(atom => atom.id))
+    if (edges.some(edge => !ids.has(edge.sourceAtomId) || !ids.has(edge.targetAtomId))) {
+      throw new Error('图谱连接缺少端点，请刷新')
+    }
+    // Another window may have committed a mirror or hidden an endpoint mid-read.
+    const latest = mirror && await graphSnapshot(before.library, before.catalogueRevision, 'finish')
+    checkView()
+    return latest?.graph ?? { atoms: [...(latest?.drafts ?? []), ...atoms], connections: edges.map(safeConnection) }
+  } catch (error) {
+    checkView()
+    if (!isOfflineError(error) || !mirror?.library) throw error
+    const cached = await graphSnapshot(mirror.library, undefined, 'offline')
+    checkView()
+    if (!cached.graph) throw error
+    return cached.graph
+  }
 }
 
 export async function listAtomConnections(id: number, params: { page: number; size: number }) {
