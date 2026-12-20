@@ -56,6 +56,28 @@ class ConnectionDiscoveryIntegrationTest {
     @Autowired
     private VectorStore vectorStore;
 
+    @Autowired
+    private com.aether.aether_backend.service.KnowledgeConnectionService connections;
+
+    @Test
+    void deletedEndpointIsExcludedBeforePaginationAndCount() {
+        var left = atomRepository.save(new KnowledgeAtom.Builder("left", ContentType.TEXT).build());
+        var gone = atomRepository.save(new KnowledgeAtom.Builder("gone", ContentType.TEXT).build());
+        var right = atomRepository.save(new KnowledgeAtom.Builder("right", ContentType.TEXT).build());
+        connections.createManual(left.getId(), gone.getId());
+        connections.createManual(gone.getId(), right.getId());
+        var live = connections.createManual(left.getId(), right.getId());
+        atomService.delete(gone.getId());
+        atomRepository.flush();
+
+        var page = connections.list(0, 1, null, null);
+        assertThat(page.totalElements()).isEqualTo(1);
+        assertThat(page.content()).extracting(c -> c.id()).containsExactly(live.id());
+        assertThat(connections.listForAtom(left.getId(), 0, 1).totalElements()).isEqualTo(1);
+        assertThat(connections.listForAtom(right.getId(), 0, 1).totalElements()).isEqualTo(1);
+        assertThat(connections.list(1, 1, null, null).content()).isEmpty();
+    }
+
     @BeforeEach
     void clearVectorStore() {
         // The in-memory store is a singleton and survives the per-test DB rollback,

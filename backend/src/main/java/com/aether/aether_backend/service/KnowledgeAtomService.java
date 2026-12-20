@@ -64,10 +64,15 @@ public class KnowledgeAtomService {
 
     @Transactional
     public KnowledgeAtom update(long id, AtomUpdateRequest request) {
+        return update(id, request, null);
+    }
+
+    @Transactional
+    public KnowledgeAtom update(long id, AtomUpdateRequest request, Long expectedVersion) {
         if (request.isEmpty()) {
             throw new BusinessException(ErrorCode.BAD_REQUEST, "更新请求不能同时为空");
         }
-        KnowledgeAtom atom = getById(id);
+        KnowledgeAtom atom = forWrite(id, expectedVersion);
         boolean contentChanged = false;
         if (request.contentText() != null) {
             if (request.contentText().isBlank()) {
@@ -80,6 +85,9 @@ public class KnowledgeAtomService {
             atom.setContentType(request.contentType());
         }
         KnowledgeAtom saved = repository.save(atom);
+        // A scoped request has an outer transaction. Flush before constructing
+        // the response so that @Version and @PreUpdate are already reflected.
+        repository.flush();
         if (contentChanged) {
             eventPublisher.publishEvent(new AtomUpdatedEvent(saved.getId()));
         }
@@ -88,8 +96,23 @@ public class KnowledgeAtomService {
 
     @Transactional
     public void delete(long id) {
-        KnowledgeAtom atom = getById(id);
-        repository.delete(atom); // logical delete via @SQLDelete
+        delete(id, null);
+    }
+
+    @Transactional
+    public void delete(long id, Long expectedVersion) {
+        KnowledgeAtom atom = forWrite(id, expectedVersion);
+        repository.delete(atom);
+        // Check @SQLDelete's affected row count before announcing the deletion.
+        repository.flush();
         eventPublisher.publishEvent(new AtomDeletedEvent(id));
+    }
+
+    private KnowledgeAtom forWrite(long id, Long expectedVersion) {
+        KnowledgeAtom atom = getById(id);
+        if (expectedVersion != null && !expectedVersion.equals(atom.getVersion())) {
+            throw new BusinessException(ErrorCode.STALE_VERSION);
+        }
+        return atom;
     }
 }

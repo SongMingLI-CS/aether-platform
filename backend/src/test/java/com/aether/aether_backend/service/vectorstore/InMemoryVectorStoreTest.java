@@ -1,6 +1,7 @@
 package com.aether.aether_backend.service.vectorstore;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
 
@@ -41,6 +42,32 @@ class InMemoryVectorStoreTest {
 
         assertThat(store.size()).isZero();
         assertThat(store.search(unitVector(0, 1.0f), 5)).isEmpty();
+    }
+
+    @Test
+    void rejectsMalformedAndMixedDimensionsWithoutReplacingAGoodPoint() {
+        store.upsert(1L, new float[]{1, 0});
+        for (float[] bad : List.of(new float[0], new float[2], new float[]{0, Float.NaN},
+                new float[]{1, Float.POSITIVE_INFINITY}, new float[]{1, 0, 0})) {
+            assertThatThrownBy(() -> store.upsert(1L, bad)).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> store.search(bad, 1)).isInstanceOf(IllegalStateException.class);
+        }
+        assertThat(store.search(new float[]{1, 0}, 1).get(0).score()).isEqualTo(1.0);
+        store.clear();
+        store.upsert(2L, new float[]{1, 0, 0});
+        assertThat(store.size()).isOne();
+    }
+
+    @Test
+    void handlesExtremeFiniteFloatsAndOwnsTheIndexedValues() {
+        float[] vector = {Float.MAX_VALUE, 0};
+        store.upsert(1L, vector);
+        vector[0] = 0;
+        store.upsert(2L, new float[]{0, Float.MIN_VALUE});
+        var hits = store.search(new float[]{Float.MAX_VALUE, 0}, 2);
+        assertThat(hits).extracting(ScoredAtom::atomId).containsExactly(1L, 2L);
+        assertThat(hits).extracting(ScoredAtom::score).containsExactly(1.0, 0.0);
+        assertThat(store.search(new float[]{0, Float.MIN_VALUE}, 1).get(0).score()).isEqualTo(1.0);
     }
 
     private float[] unitVector(int index, float value) {

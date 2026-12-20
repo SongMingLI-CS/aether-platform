@@ -56,7 +56,8 @@ class KnowledgeConnectionServiceTest {
     void updateStatus_ignored_updatesStatus() {
         KnowledgeConnection connection = connection(1L);
         when(connectionRepository.findById(1L)).thenReturn(Optional.of(connection));
-        when(atomRepository.findAllById(List.of(1L, 2L))).thenReturn(List.of());
+        when(atomRepository.findAllById(List.of(1L, 2L)))
+                .thenReturn(List.of(atom(1L, "live"), atom(2L, "also live")));
 
         ConnectionResponse response = service.updateStatus(1L, ConnectionStatus.IGNORED);
 
@@ -122,6 +123,29 @@ class KnowledgeConnectionServiceTest {
         assertThat(existing.getOrigin()).isEqualTo(ConnectionOrigin.MANUAL);
         assertThat(existing.getSimilarity()).isEqualTo(1.0);
         verify(connectionRepository).save(existing);
+    }
+
+    @Test
+    void feedbackRequiresBothEndpointsBeforeMutating() {
+        KnowledgeConnection edge = connection(9L);
+        when(connectionRepository.findById(9L)).thenReturn(Optional.of(edge));
+        when(atomRepository.findAllById(List.of(1L, 2L))).thenReturn(List.of(atom(2L, "visible")));
+        assertThatThrownBy(() -> service.updateStatus(9L, ConnectionStatus.CONFIRMED))
+                .isInstanceOf(BusinessException.class);
+        assertThat(edge.getStatus()).isEqualTo(ConnectionStatus.PENDING);
+        verify(connectionRepository, org.mockito.Mockito.never()).save(any());
+    }
+
+    @Test
+    void responseDoesNotRepeatHistoricalAutoReason() {
+        KnowledgeConnection edge = connection(7L);
+        edge.setReason("obsolete private snippet");
+        when(connectionRepository.findById(7L)).thenReturn(Optional.of(edge));
+        when(atomRepository.findAllById(List.of(1L, 2L)))
+                .thenReturn(List.of(atom(1L, "new text"), atom(2L, "still live")));
+        var result = service.updateStatus(7L, ConnectionStatus.IGNORED);
+        assertThat(result.reason()).doesNotContain("obsolete private snippet");
+        assertThat(result.sourceText()).isEqualTo("new text");
     }
 
     private KnowledgeConnection connection(long id) {

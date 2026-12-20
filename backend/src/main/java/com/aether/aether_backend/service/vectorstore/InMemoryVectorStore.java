@@ -20,9 +20,21 @@ public class InMemoryVectorStore implements VectorStore {
 
     private final Map<Long, float[]> vectors = new ConcurrentHashMap<>();
 
+    private volatile int dimensions;
+
     @Override
-    public void upsert(long atomId, float[] vector) {
-        vectors.put(atomId, vector);
+    public synchronized void upsert(long atomId, float[] vector) {
+        VectorStore.requireSignal(vector);
+        requireDimensions(vector.length);
+        dimensions = vector.length;
+        vectors.put(atomId, vector.clone());
+    }
+
+    private void requireDimensions(int length) {
+        int expected = dimensions;
+        if (expected != 0 && expected != length) {
+            throw new IllegalStateException("Vector dimension does not match the in-memory index");
+        }
     }
 
     @Override
@@ -31,12 +43,18 @@ public class InMemoryVectorStore implements VectorStore {
     }
 
     @Override
-    public void clear() {
+    public synchronized void clear() {
         vectors.clear();
+        dimensions = 0;
     }
 
     @Override
     public List<ScoredAtom> search(float[] queryVector, int topK) {
+        if (topK <= 0) {
+            return List.of();
+        }
+        VectorStore.requireSignal(queryVector);
+        requireDimensions(queryVector.length);
         List<ScoredAtom> hits = new ArrayList<>();
         double queryNorm = norm(queryVector);
         for (Map.Entry<Long, float[]> entry : vectors.entrySet()) {
@@ -44,7 +62,7 @@ public class InMemoryVectorStore implements VectorStore {
             hits.add(new ScoredAtom(entry.getKey(), score));
         }
         hits.sort(Comparator.comparingDouble(ScoredAtom::score).reversed());
-        return hits.stream().limit(Math.max(topK, 0)).toList();
+        return hits.stream().limit(topK).toList();
     }
 
     @Override
@@ -53,22 +71,20 @@ public class InMemoryVectorStore implements VectorStore {
     }
 
     private double cosine(float[] a, float[] b, double normA) {
-        double normB = norm(b);
-        if (normA == 0 || normB == 0) {
-            return 0;
+        if (a.length != b.length) {
+            throw new IllegalStateException("Index dimensions changed during search");
         }
         double dot = 0;
-        int limit = Math.min(a.length, b.length);
-        for (int i = 0; i < limit; i++) {
-            dot += a[i] * b[i];
+        for (int i = 0; i < a.length; i++) {
+            dot += (double) a[i] * b[i];
         }
-        return dot / (normA * normB);
+        return dot / (normA * norm(b));
     }
 
     private double norm(float[] vector) {
         double sum = 0;
         for (float v : vector) {
-            sum += v * v;
+            sum += (double) v * v;
         }
         return Math.sqrt(sum);
     }

@@ -68,9 +68,15 @@ public class KnowledgeConnectionService {
         }
         KnowledgeConnection connection = connectionRepository.findById(id)
                 .orElseThrow(() -> new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "连接不存在: id=" + id));
+        Map<Long, String> snippets = fetchSnippets(List.of(connection));
+        String source = snippets.get(connection.getSourceAtomId());
+        String target = snippets.get(connection.getTargetAtomId());
+        if (source == null || target == null) {
+            throw new BusinessException(ErrorCode.RESOURCE_NOT_FOUND, "连接端点已不可见");
+        }
         connection.setStatus(status);
         connectionRepository.save(connection);
-        return toResponse(connection);
+        return ConnectionResponse.from(connection, source, target);
     }
 
     /**

@@ -31,7 +31,9 @@ public interface KnowledgeConnectionRepository extends JpaRepository<KnowledgeCo
      */
     @Query("""
             select c from KnowledgeConnection c
-            where c.sourceAtomId = :atomId or c.targetAtomId = :atomId
+            where (c.sourceAtomId = :atomId or c.targetAtomId = :atomId)
+              and exists (select 1 from KnowledgeAtom a where a.id = c.sourceAtomId and a.isDeleted = false)
+              and exists (select 1 from KnowledgeAtom b where b.id = c.targetAtomId and b.isDeleted = false)
             order by c.similarity desc, c.id desc
             """)
     Page<KnowledgeConnection> findByAtomId(@Param("atomId") long atomId, Pageable pageable);
@@ -43,6 +45,8 @@ public interface KnowledgeConnectionRepository extends JpaRepository<KnowledgeCo
             select c from KnowledgeConnection c
             where (:status is null or c.status = :status)
               and (:minSimilarity is null or c.similarity >= :minSimilarity)
+              and exists (select 1 from KnowledgeAtom a where a.id = c.sourceAtomId and a.isDeleted = false)
+              and exists (select 1 from KnowledgeAtom b where b.id = c.targetAtomId and b.isDeleted = false)
             order by c.similarity desc, c.id desc
             """)
     Page<KnowledgeConnection> search(@Param("status") ConnectionStatus status,

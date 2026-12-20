@@ -48,16 +48,32 @@ public class HybridSearchService {
         this.vectorStore = vectorStore;
     }
 
+    public record SearchResult(List<SearchHitResponse> hits, boolean textOnly) {}
+
     public List<SearchHitResponse> search(String query, int limit) {
+        return searchWithStatus(query, limit).hits();
+    }
+
+    public SearchResult searchWithStatus(String query, int limit) {
         if (!StringUtils.hasText(query)) {
-            return List.of();
+            return new SearchResult(List.of(), false);
         }
         int effectiveLimit = clampLimit(limit);
         String q = query.trim();
-
-        // Dual recall.
-        List<Long> vectorRank = vectorStore.search(embeddingClient.embed(q), effectiveLimit)
-                .stream().map(ScoredAtom::atomId).toList();
+        List<Long> vectorRank;
+        boolean textOnly = false;
+        try {
+            float[] queryVector = embeddingClient.embed(q);
+            textOnly = !VectorStore.hasSignal(queryVector);
+            // A rank alone is not evidence of similarity. Never award RRF points for
+            // zero overlap or let repeated IDs from a single source vote more than once.
+            vectorRank = textOnly ? List.of() : vectorStore.search(queryVector, effectiveLimit).stream()
+                    .filter(hit -> Double.isFinite(hit.score()) && hit.score() > 0)
+                    .map(ScoredAtom::atomId).distinct().toList();
+        } catch (IllegalStateException | org.springframework.web.client.RestClientException unavailable) {
+            vectorRank = List.of();
+            textOnly = true;
+        }
         List<Long> textRank = atomRepository.fullTextSearchIds(q, effectiveLimit)
                 .stream().map(row -> ((Number) row[0]).longValue()).toList();
 
@@ -68,11 +84,10 @@ public class HybridSearchService {
 
         List<Long> ordered = fused.entrySet().stream()
                 .sorted(Map.Entry.<Long, Double>comparingByValue().reversed())
-                .limit(effectiveLimit)
                 .map(Map.Entry::getKey)
                 .toList();
         if (ordered.isEmpty()) {
-            return List.of();
+            return new SearchResult(List.of(), textOnly);
         }
 
         // Preserve RRF order (findAllById does not guarantee order).
@@ -83,9 +98,12 @@ public class HybridSearchService {
             KnowledgeAtom atom = byId.get(id);
             if (atom != null) {
                 result.add(new SearchHitResponse(AtomResponse.from(atom), fused.get(id)));
+                if (result.size() == effectiveLimit) {
+                    break;
+                }
             }
         }
-        return result;
+        return new SearchResult(result, textOnly);
     }
 
     private void addRrf(Map<Long, Double> fused, List<Long> rankedIds) {

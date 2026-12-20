@@ -38,6 +38,9 @@ class ConnectionControllerTest {
     @MockBean
     private ConnectionStreamService streamService;
 
+    @MockBean
+    private com.aether.aether_backend.service.OperationService operations;
+
     @Test
     void list_returnsPageInsideEnvelope() throws Exception {
         ConnectionResponse connection = new ConnectionResponse(

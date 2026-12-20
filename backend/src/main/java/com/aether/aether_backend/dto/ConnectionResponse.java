@@ -28,7 +28,8 @@ public record ConnectionResponse(Long id,
                 connection.getSimilarity(),
                 connection.getStatus(),
                 connection.getOrigin(),
-                connection.getReason(),
+                // Old automatic reasons may still contain a previous revision of either note.
+                connection.getOrigin() == ConnectionOrigin.MANUAL ? "手动建立连接" : "内容语义相近，疑似相关",
                 connection.getCreatedAt());
     }
 }

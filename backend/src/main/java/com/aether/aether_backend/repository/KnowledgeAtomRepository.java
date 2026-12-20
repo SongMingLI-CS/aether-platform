@@ -24,6 +24,7 @@ public interface KnowledgeAtomRepository extends JpaRepository<KnowledgeAtom, Lo
             select a from KnowledgeAtom a
             where (:contentType is null or a.contentType = :contentType)
               and (:keyword is null or lower(a.contentText) like lower(concat('%', :keyword, '%')))
+            order by a.id desc
             """)
     Page<KnowledgeAtom> search(@Param("contentType") ContentType contentType,
                                @Param("keyword") String keyword,
@@ -39,7 +40,7 @@ public interface KnowledgeAtomRepository extends JpaRepository<KnowledgeAtom, Lo
             FROM t_knowledge_atom a
             WHERE a.is_deleted = 0
               AND MATCH(a.content_text) AGAINST (:query IN NATURAL LANGUAGE MODE) > 0
-            ORDER BY relevance DESC
+            ORDER BY relevance DESC, a.id DESC
             LIMIT :limit
             """, nativeQuery = true)
     List<Object[]> fullTextSearchIds(@Param("query") String query, @Param("limit") int limit);

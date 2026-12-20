@@ -10,6 +10,27 @@ import java.util.List;
  */
 public interface VectorStore {
 
+    /** A short fingerprint can legitimately have no n-grams. It has no cosine direction. */
+    static boolean hasSignal(float[] vector) {
+        if (vector == null || vector.length == 0) {
+            throw new IllegalStateException("Missing embedding");
+        }
+        boolean nonZero = false;
+        for (float value : vector) {
+            if (!Float.isFinite(value)) {
+                throw new IllegalStateException("Invalid embedding component");
+            }
+            nonZero |= value != 0;
+        }
+        return nonZero;
+    }
+
+    static void requireSignal(float[] vector) {
+        if (!hasSignal(vector)) {
+            throw new IllegalStateException("Cannot use a zero vector for cosine similarity");
+        }
+    }
+
     void upsert(long atomId, float[] vector);
 
     void remove(long atomId);

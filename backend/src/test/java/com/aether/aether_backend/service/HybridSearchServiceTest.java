@@ -36,8 +36,50 @@ class HybridSearchServiceTest {
     private HybridSearchService service;
 
     @Test
+    void shortFingerprintUsesTextWithoutInventingCandidates() {
+        when(embeddingClient.embed("索引")).thenReturn(new float[64]);
+        when(atomRepository.fullTextSearchIds("索引", 3)).thenReturn(List.<Object[]>of(new Object[]{4L, 1.0}));
+        when(atomRepository.findAllById(any())).thenReturn(List.of(atom(4L, "索引")));
+        var result = service.searchWithStatus("索引", 3);
+        org.mockito.Mockito.verifyNoInteractions(vectorStore);
+        assertThat(result.textOnly()).isTrue();
+        assertThat(result.hits()).extracting(hit -> hit.atom().id()).containsExactly(4L);
+    }
+
+    @Test
+    void nonPositiveOrRepeatedVectorScoresCannotEarnExtraRank() {
+        when(embeddingClient.embed("term")).thenReturn(new float[]{1, 0});
+        when(vectorStore.search(any(), eq(6))).thenReturn(List.of(
+                new ScoredAtom(4L, 0), new ScoredAtom(3L, -0.4), new ScoredAtom(5L, Double.NaN),
+                new ScoredAtom(1L, 0.8), new ScoredAtom(2L, 0.7), new ScoredAtom(2L, 0.7)));
+        when(atomRepository.fullTextSearchIds("term", 6)).thenReturn(List.of());
+        when(atomRepository.findAllById(any())).thenReturn(List.of(atom(1L, "one"), atom(2L, "two"),
+                atom(3L, "three"), atom(4L, "four"), atom(5L, "five")));
+        assertThat(service.search("term", 6)).extracting(hit -> hit.atom().id()).containsExactly(1L, 2L);
+    }
+
+    @Test
+    void unavailableEmbeddingPreservesLexicalResults() {
+        when(embeddingClient.embed("term")).thenThrow(new IllegalStateException("provider unavailable"));
+        when(atomRepository.fullTextSearchIds("term", 3)).thenReturn(List.<Object[]>of(new Object[]{4L, 1.0}));
+        when(atomRepository.findAllById(any())).thenReturn(List.of(atom(4L, "term")));
+        var result = service.searchWithStatus("term", 3);
+        assertThat(result.textOnly()).isTrue();
+        assertThat(result.hits()).extracting(hit -> hit.atom().id()).containsExactly(4L);
+    }
+
+    @Test
+    void invisibleVectorCandidateDoesNotDisplaceLiveTextHit() {
+        when(embeddingClient.embed("term")).thenReturn(new float[]{1f, 0f});
+        when(vectorStore.search(any(), eq(1))).thenReturn(List.of(new ScoredAtom(90L, 0.9)));
+        when(atomRepository.fullTextSearchIds("term", 1)).thenReturn(List.<Object[]>of(new Object[]{4L, 1.0}));
+        when(atomRepository.findAllById(any())).thenReturn(List.of(atom(4L, "term")));
+        assertThat(service.search("term", 1)).extracting(hit -> hit.atom().id()).containsExactly(4L);
+    }
+
+    @Test
     void search_fusesVectorAndTextRanksWithRrf() {
-        when(embeddingClient.embed("q")).thenReturn(new float[8]);
+        when(embeddingClient.embed("q")).thenReturn(new float[]{1f, 0f});
         when(vectorStore.search(any(float[].class), eq(20)))
                 .thenReturn(List.of(new ScoredAtom(1L, 0.9), new ScoredAtom(2L, 0.8)));
         when(atomRepository.fullTextSearchIds("q", 20))
@@ -60,7 +102,7 @@ class HybridSearchServiceTest {
 
     @Test
     void search_clampsLimitToMax() {
-        when(embeddingClient.embed("q")).thenReturn(new float[8]);
+        when(embeddingClient.embed("q")).thenReturn(new float[]{1f, 0f});
         when(vectorStore.search(any(float[].class), eq(50)))
                 .thenReturn(List.of(new ScoredAtom(1L, 0.9)));
         when(atomRepository.fullTextSearchIds("q", 50)).thenReturn(List.of());

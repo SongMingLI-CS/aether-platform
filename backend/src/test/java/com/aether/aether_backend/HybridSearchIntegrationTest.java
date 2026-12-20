@@ -81,6 +81,23 @@ class HybridSearchIntegrationTest {
     }
 
     @Test
+    void shortQueriesOnlyReturnRealFullTextMatches() {
+        KnowledgeAtom note = atomRepository.saveAndFlush(new KnowledgeAtom.Builder(
+                "向量索引设计", ContentType.TEXT).build());
+        for (String text : List.of("合成样本天气预报", "合成样本蓝色海水")) {
+            KnowledgeAtom other = atomRepository.saveAndFlush(new KnowledgeAtom.Builder(text, ContentType.TEXT).build());
+            vectorStore.upsert(other.getId(), embeddingClient.embed(text));
+        }
+        List<Long> literal = atomRepository.fullTextSearchIds("索引", 10).stream()
+                .map(row -> ((Number) row[0]).longValue()).toList();
+        assertThat(literal).containsExactly(note.getId());
+        var result = hybridSearchService.searchWithStatus("索引", 10);
+        assertThat(result.textOnly()).isTrue();
+        assertThat(result.hits()).extracting(hit -> hit.atom().id()).containsExactly(note.getId());
+        assertThat(hybridSearchService.search("斑鸠", 10)).isEmpty();
+    }
+
+    @Test
     void hybridSearch_ranksRelevantAtomFirst() {
         KnowledgeAtom redis = atomRepository.saveAndFlush(new KnowledgeAtom.Builder(
                 "Redis 缓存穿透与缓存雪崩的解决方案", ContentType.TEXT).build());

@@ -5,6 +5,7 @@ import jakarta.persistence.*;
 import java.time.Instant;
 import org.hibernate.annotations.SQLDelete;
 import org.hibernate.annotations.SQLRestriction;
+import org.hibernate.jdbc.Expectation;
 
 /**
  * Aether 核心领域实体 (Domain Entity): 知识原子
@@ -17,7 +18,8 @@ import org.hibernate.annotations.SQLRestriction;
 // Logical delete: delete() issues an UPDATE ... SET is_deleted = 1 instead of a
 // physical DELETE, and every read is restricted to non-deleted rows.
 // The version predicate/update keeps optimistic locking consistent.
-@SQLDelete(sql = "UPDATE t_knowledge_atom SET is_deleted = 1, version = version + 1 WHERE id = ? AND version = ?")
+@SQLDelete(sql = "UPDATE t_knowledge_atom SET is_deleted = 1, version = version + 1 WHERE id = ? AND version = ? AND is_deleted = 0",
+        verify = Expectation.RowCount.class)
 @SQLRestriction("is_deleted = 0")
 public class KnowledgeAtom {
 

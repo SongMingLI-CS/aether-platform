@@ -14,6 +14,21 @@ import org.springframework.web.client.RestClient;
 class OllamaEmbeddingClientTest {
 
     @Test
+    void invalidProviderVectorsCannotReachTheIndex() {
+        for (String data : java.util.List.of("{}", "{\"embedding\":[1]}",
+                "{\"embedding\":[0,0]}", "{\"embedding\":[1,\"bad\"]}", "{\"embedding\":[1,1e90]}")) {
+            RestClient.Builder builder = RestClient.builder();
+            MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+            server.expect(requestTo("http://localhost:11434/api/embeddings"))
+                    .andRespond(withSuccess(data, MediaType.APPLICATION_JSON));
+            var client = new OllamaEmbeddingClient(builder, "http://localhost:11434", "test", 2);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.embed("example"))
+                    .isInstanceOf(IllegalStateException.class);
+            server.verify();
+        }
+    }
+
+    @Test
     void embed_parsesOllamaEmbeddingArray() {
         RestClient.Builder builder = RestClient.builder();
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();

@@ -2,6 +2,7 @@ package com.aether.aether_backend.controller;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
@@ -46,6 +47,19 @@ class AtomControllerTest {
 
     @MockBean
     private HybridSearchService hybridSearchService;
+
+    @MockBean
+    private com.aether.aether_backend.service.OperationService operations;
+
+    @Test
+    void incompleteIdempotencyHeadersNeverFallBackToLegacyCreation() throws Exception {
+        mockMvc.perform(post("/api/v1/atoms")
+                        .header("Idempotency-Key", "invalid")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"contentText\":\"sample\",\"contentType\":\"TEXT\"}"))
+                .andExpect(status().isBadRequest());
+        org.mockito.Mockito.verifyNoInteractions(service);
+    }
 
     @Test
     void create_returns201WithCreatedAtom() throws Exception {
@@ -109,7 +123,7 @@ class AtomControllerTest {
 
     @Test
     void update_patchesAtom() throws Exception {
-        when(service.update(eq(3L), any(AtomUpdateRequest.class))).thenReturn(atom(3L, "patched"));
+        when(service.update(eq(3L), any(AtomUpdateRequest.class), isNull())).thenReturn(atom(3L, "patched"));
 
         mockMvc.perform(patch("/api/v1/atoms/3")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -120,7 +134,7 @@ class AtomControllerTest {
 
     @Test
     void delete_returnsOk() throws Exception {
-        doNothing().when(service).delete(5L);
+        doNothing().when(service).delete(5L, null);
 
         mockMvc.perform(delete("/api/v1/atoms/5"))
                 .andExpect(status().isOk())
@@ -129,13 +143,25 @@ class AtomControllerTest {
 
     @Test
     void search_returnsFusedHits() throws Exception {
-        when(hybridSearchService.search("如何设计队列", 20))
-                .thenReturn(List.of(new SearchHitResponse(AtomResponse.from(atom(7L, "redis 队列")), 0.03)));
+        when(hybridSearchService.searchWithStatus("如何设计队列", 20))
+                .thenReturn(new HybridSearchService.SearchResult(
+                        List.of(new SearchHitResponse(AtomResponse.from(atom(7L, "redis 队列")), 0.03)), false));
 
         mockMvc.perform(get("/api/v1/atoms/search").param("query", "如何设计队列"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(0))
                 .andExpect(jsonPath("$.data[0].atom.id").value(7));
+    }
+
+    @Test
+    void search_reportsTextOnlyWithoutChangingResponseShape() throws Exception {
+        when(hybridSearchService.searchWithStatus("term", 20))
+                .thenReturn(new HybridSearchService.SearchResult(List.of(), true));
+        mockMvc.perform(get("/api/v1/atoms/search").param("query", "term"))
+                .andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
+                        .string("X-Search-Mode", "text"))
+                .andExpect(jsonPath("$.data").isArray());
     }
 
     private static KnowledgeAtom atom(long id, String contentText) {

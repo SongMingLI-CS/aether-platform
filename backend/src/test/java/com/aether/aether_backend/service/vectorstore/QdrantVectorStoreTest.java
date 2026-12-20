@@ -21,15 +21,100 @@ class QdrantVectorStoreTest {
     private static final String COLLECTION = "aether_atoms";
 
     @Test
+    void removalRequiresAConfirmedWriteAndDoesNotHideAnOutage() {
+        for (String status : List.of("completed", "acknowledged", "unavailable")) {
+            var builder = RestClient.builder();
+            var server = MockRestServiceServer.bindTo(builder).build();
+            server.expect(requestTo(BASE + "/collections/" + COLLECTION + "/points/delete?wait=true"))
+                    .andExpect(method(HttpMethod.POST))
+                    .andRespond(status.equals("unavailable") ? withStatus(HttpStatus.SERVICE_UNAVAILABLE)
+                            : withSuccess("{\"result\":{\"status\":\"" + status + "\"}}", MediaType.APPLICATION_JSON));
+            var store = new QdrantVectorStore(builder, BASE, COLLECTION);
+            if (status.equals("completed")) {
+                store.remove(42L);
+            } else {
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.remove(42L))
+                        .isInstanceOf(IllegalStateException.class);
+            }
+            server.verify();
+        }
+    }
+
+    @Test
+    void invalidVectorsCannotCreateCollectionsOrTriggerAnyHttpCall() {
+        var builder = RestClient.builder();
+        var server = MockRestServiceServer.bindTo(builder).build();
+        var store = new QdrantVectorStore(builder, BASE, COLLECTION);
+        for (float[] bad : List.of(new float[0], new float[2], new float[]{Float.NaN, 1},
+                new float[]{1, Float.POSITIVE_INFINITY})) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.upsert(1L, bad))
+                    .isInstanceOf(IllegalStateException.class);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.search(bad, 1))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+        server.verify();
+    }
+
+    @Test
+    void existingCollectionIsSearchableOnRestartWithoutAnyWrite() {
+        var builder = RestClient.builder();
+        var server = MockRestServiceServer.bindTo(builder).build();
+        server.expect(requestTo(BASE + "/collections/" + COLLECTION)).andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess("""
+                        {"result":{"points_count":4,"config":{"params":{"vectors":{"size":2,"distance":"Cosine"}}}}}
+                        """, MediaType.APPLICATION_JSON));
+        server.expect(requestTo(BASE + "/collections/" + COLLECTION + "/points/search"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess("{\"result\":[{\"id\":17,\"score\":0.8}]}", MediaType.APPLICATION_JSON));
+        var store = new QdrantVectorStore(builder, BASE, COLLECTION);
+        assertThat(store.size()).isEqualTo(4);
+        assertThat(store.search(new float[]{1, 0}, 2)).extracting(ScoredAtom::atomId).containsExactly(17L);
+        server.verify();
+    }
+
+    @Test
+    void existingCollectionRejectsIncompatibleDimensionsWithoutRecreatingIt() {
+        var builder = RestClient.builder();
+        var server = MockRestServiceServer.bindTo(builder).build();
+        server.expect(requestTo(BASE + "/collections/" + COLLECTION)).andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess("""
+                        {"result":{"points_count":4,"config":{"params":{"vectors":{"size":3,"distance":"Cosine"}}}}}
+                        """, MediaType.APPLICATION_JSON));
+        var store = new QdrantVectorStore(builder, BASE, COLLECTION);
+        assertThat(store.size()).isEqualTo(4);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.upsert(7L, new float[]{1, 0}))
+                .isInstanceOf(IllegalStateException.class);
+        server.verify();
+    }
+
+    @Test
+    void wrongMetricOrServiceFailureIsNotAnEmptyCollection() {
+        for (boolean offline : List.of(false, true)) {
+            var builder = RestClient.builder();
+            var server = MockRestServiceServer.bindTo(builder).build();
+            server.expect(requestTo(BASE + "/collections/" + COLLECTION)).andExpect(method(HttpMethod.GET))
+                    .andRespond(offline ? withStatus(HttpStatus.SERVICE_UNAVAILABLE) : withSuccess("""
+                            {"result":{"points_count":4,"config":{"params":{"vectors":{"size":2,"distance":"Dot"}}}}}
+                            """, MediaType.APPLICATION_JSON));
+            var store = new QdrantVectorStore(builder, BASE, COLLECTION);
+            org.assertj.core.api.Assertions.assertThatThrownBy(store::size).isInstanceOf(IllegalStateException.class);
+            server.verify();
+        }
+    }
+
+    @Test
     void upsertThenSearch_returnsNearestHits() {
         RestClient.Builder builder = RestClient.builder();
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        server.expect(requestTo(BASE + "/collections/" + COLLECTION))
+                .andExpect(method(HttpMethod.GET)).andRespond(withStatus(HttpStatus.NOT_FOUND));
         server.expect(requestTo(BASE + "/collections/" + COLLECTION))
                 .andExpect(method(HttpMethod.PUT))
                 .andRespond(withSuccess());
         server.expect(requestTo(BASE + "/collections/" + COLLECTION + "/points?wait=true"))
                 .andExpect(method(HttpMethod.PUT))
-                .andRespond(withSuccess());
+                .andRespond(withSuccess("{\"result\":{\"status\":\"completed\"},\"status\":\"ok\"}",
+                        MediaType.APPLICATION_JSON));
         server.expect(requestTo(BASE + "/collections/" + COLLECTION + "/points/search"))
                 .andExpect(method(HttpMethod.POST))
                 .andRespond(withSuccess("{\"result\":[{\"id\":2,\"score\":0.92},{\"id\":3,\"score\":0.41}]}",
@@ -50,6 +135,8 @@ class QdrantVectorStoreTest {
     void search_withoutUpsert_returnsEmpty() {
         RestClient.Builder builder = RestClient.builder();
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        server.expect(requestTo(BASE + "/collections/" + COLLECTION))
+                .andExpect(method(HttpMethod.GET)).andRespond(withStatus(HttpStatus.NOT_FOUND));
 
         QdrantVectorStore store = new QdrantVectorStore(builder, BASE, COLLECTION);
 
@@ -67,6 +154,53 @@ class QdrantVectorStoreTest {
         QdrantVectorStore store = new QdrantVectorStore(builder, BASE, COLLECTION);
 
         assertThat(store.size()).isZero();
+        server.verify();
+    }
+
+    @Test
+    void successfulHttpStatusAloneDoesNotConfirmAnUpsert() {
+        for (String response : List.of("{}", "{\"result\":{\"status\":\"acknowledged\"}}",
+                "{\"result\":{\"status\":\"completed\"},\"status\":\"error\"}")) {
+            var builder = RestClient.builder();
+            var server = MockRestServiceServer.bindTo(builder).build();
+            server.expect(requestTo(BASE + "/collections/" + COLLECTION)).andRespond(withSuccess("""
+                    {"result":{"points_count":1,"config":{"params":{"vectors":{"size":2,"distance":"Cosine"}}}}}
+                    """, MediaType.APPLICATION_JSON));
+            server.expect(requestTo(BASE + "/collections/" + COLLECTION + "/points?wait=true"))
+                    .andRespond(withSuccess(response, MediaType.APPLICATION_JSON));
+            var store = new QdrantVectorStore(builder, BASE, COLLECTION);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.upsert(9L, new float[]{1, 0}))
+                    .isInstanceOf(IllegalStateException.class);
+            server.verify();
+        }
+    }
+
+    @Test
+    void removeOnlyTreatsTheMissingCollectionAsEmptyAfterMetadataConfirmsIt() {
+        var builder = RestClient.builder();
+        var server = MockRestServiceServer.bindTo(builder).build();
+        server.expect(requestTo(BASE + "/collections/" + COLLECTION + "/points/delete?wait=true"))
+                .andRespond(withStatus(HttpStatus.NOT_FOUND));
+        server.expect(requestTo(BASE + "/collections/" + COLLECTION))
+                .andRespond(withStatus(HttpStatus.NOT_FOUND));
+        var store = new QdrantVectorStore(builder, BASE, COLLECTION);
+        store.remove(17L);
+        server.verify();
+    }
+
+    @Test
+    void aMissingDeletionRouteIsNotAPointDeletion() {
+        var builder = RestClient.builder();
+        var server = MockRestServiceServer.bindTo(builder).build();
+        server.expect(requestTo(BASE + "/collections/" + COLLECTION + "/points/delete?wait=true"))
+                .andRespond(withStatus(HttpStatus.NOT_FOUND));
+        server.expect(requestTo(BASE + "/collections/" + COLLECTION))
+                .andRespond(withSuccess("""
+                        {"result":{"points_count":2,"config":{"params":{"vectors":{"size":2,"distance":"Cosine"}}}}}
+                        """, MediaType.APPLICATION_JSON));
+        var store = new QdrantVectorStore(builder, BASE, COLLECTION);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.remove(17L))
+                .isInstanceOf(IllegalStateException.class);
         server.verify();
     }
 }

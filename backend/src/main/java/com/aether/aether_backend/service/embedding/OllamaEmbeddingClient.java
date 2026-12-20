@@ -2,8 +2,6 @@ package com.aether.aether_backend.service.embedding;
 
 import java.util.Map;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.MediaType;
@@ -23,8 +21,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 @Component
 @ConditionalOnProperty(name = "aether.embedding.provider", havingValue = "ollama")
 public class OllamaEmbeddingClient implements EmbeddingClient {
-
-    private static final Logger log = LoggerFactory.getLogger(OllamaEmbeddingClient.class);
 
     private final RestClient restClient;
     private final String model;
@@ -52,13 +48,21 @@ public class OllamaEmbeddingClient implements EmbeddingClient {
                 .body(JsonNode.class);
 
         JsonNode embedding = response == null ? null : response.get("embedding");
-        if (embedding == null || !embedding.isArray()) {
-            log.warn("Ollama returned no 'embedding' array for model '{}': {}", model, response);
-            return new float[dimensions];
+        if (embedding == null || !embedding.isArray() || embedding.size() != dimensions) {
+            throw new IllegalStateException("Missing or incompatible embedding dimensions");
         }
-        float[] vector = new float[embedding.size()];
-        for (int i = 0; i < embedding.size(); i++) {
-            vector[i] = embedding.get(i).floatValue();
+        float[] vector = new float[dimensions];
+        boolean nonZero = false;
+        for (int i = 0; i < dimensions; i++) {
+            JsonNode component = embedding.get(i);
+            if (!component.isNumber() || !Float.isFinite(component.floatValue())) {
+                throw new IllegalStateException("Invalid embedding component");
+            }
+            vector[i] = component.floatValue();
+            nonZero |= vector[i] != 0;
+        }
+        if (!nonZero) {
+            throw new IllegalStateException("Zero embedding for non-blank input");
         }
         return vector;
     }
