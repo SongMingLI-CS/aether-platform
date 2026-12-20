@@ -24,7 +24,7 @@ import com.aether.aether_backend.domain.event.AtomUpdatedEvent;
  */
 @Service
 public class DiscoveryWorkQueue {
-    public record Lease(long atomId, long version, boolean removal, String token, int attempt) {}
+    public record Lease(long atomId, long version, boolean removal, boolean indexOnly, String token, int attempt) {}
     private record Target(long version, boolean removal) {}
     private record Ownership(boolean owned, boolean recheck, boolean active, boolean quarantined) {}
 
@@ -72,25 +72,55 @@ public class DiscoveryWorkQueue {
     }
 
     private void record(long id) {
-        Target actual = target(id);
+        record(id, target(id), false);
+    }
+
+    private void record(long id, Target actual, boolean indexOnly) {
         String kind = actual.removal() ? "REMOVE" : "INDEX";
         jdbc.update("""
-                INSERT INTO discovery_work(atom_id,target_version,work_kind,available_at,enqueued_at)
-                VALUES(?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
+                INSERT INTO discovery_work(atom_id,target_version,work_kind,available_at,enqueued_at,index_only)
+                VALUES(?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),?)
                 ON DUPLICATE KEY UPDATE target_version=?,work_kind=?,available_at=UTC_TIMESTAMP(6),
-                    enqueued_at=UTC_TIMESTAMP(6),lease_id=NULL,attempts=0,quarantined=0,recheck=0,index_ready=0
-                """, id, actual.version(), kind, actual.version(), kind);
+                    enqueued_at=UTC_TIMESTAMP(6),lease_id=NULL,attempts=0,quarantined=0,recheck=0,index_ready=0,index_only=?
+                """, id, actual.version(), kind, indexOnly, actual.version(), kind, indexOnly);
+    }
+
+    public long bootstrapUpperBound() {
+        return jdbc.queryForObject("SELECT COALESCE(MAX(id),0) FROM t_knowledge_atom", Long.class);
+    }
+
+    /** Bound the scan by primary key, including tombstones in the page limit.
+     * Lock in the same order as writers. Never reset pending work, a lease,
+     * backoff or quarantine, including when a partially prepared scan restarts. */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public long enqueueBootstrapPage(long after, long through) {
+        var ids = jdbc.queryForList("""
+                SELECT id FROM t_knowledge_atom FORCE INDEX (PRIMARY)
+                WHERE id>? AND id<=? ORDER BY id LIMIT 128 FOR UPDATE
+                """, Long.class, after, through);
+        if (ids.isEmpty()) return through;
+        long end = ids.getLast();
+        // Historical points should be searchable before ordinary pending jobs
+        // run discovery. Only their FIRST attempt receives the early deadline.
+        jdbc.update("""
+                INSERT INTO discovery_work(atom_id,target_version,work_kind,available_at,enqueued_at,index_only)
+                SELECT a.id,a.version,'INDEX','1970-01-01 00:00:00',UTC_TIMESTAMP(6),1
+                FROM t_knowledge_atom a WHERE a.id>? AND a.id<=? AND a.is_deleted=0
+                ORDER BY a.id
+                ON DUPLICATE KEY UPDATE atom_id=discovery_work.atom_id
+                """, after, end);
+        return end;
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public Optional<Lease> claim() {
         String token = UUID.randomUUID().toString();
         List<Lease> rows = jdbc.query("""
-                SELECT atom_id,target_version,work_kind,attempts FROM discovery_work
+                SELECT atom_id,target_version,work_kind,attempts,index_only FROM discovery_work
                 WHERE quarantined=0 AND available_at<=UTC_TIMESTAMP(6)
                 ORDER BY available_at, atom_id LIMIT 1 FOR UPDATE SKIP LOCKED
                 """, (r, n) -> new Lease(r.getLong(1), r.getLong(2), "REMOVE".equals(r.getString(3)),
-                token, r.getInt(4) + 1));
+                r.getBoolean(5), token, r.getInt(4) + 1));
         if (rows.isEmpty()) return Optional.empty();
         Lease job = rows.getFirst();
         if (job.attempt() > maxAttempts) {
@@ -144,9 +174,10 @@ public class DiscoveryWorkQueue {
                 FROM discovery_work WHERE atom_id=? FOR UPDATE
                 """, (r, n) -> new Ownership(job.token().equals(r.getString(1)), r.getBoolean(2),
                 r.getBoolean(3), r.getBoolean(4)), job.atomId());
+        boolean sameBootstrap = job.indexOnly() && !actual.removal() && job.version() == actual.version();
         if (rows.isEmpty()) {
             // A late vector write may have followed a successful newer worker.
-            if (touchedVector) record(job.atomId());
+            if (touchedVector) record(job.atomId(), actual, sameBootstrap);
             return false;
         }
         Ownership owner = rows.getFirst();
@@ -158,7 +189,7 @@ public class DiscoveryWorkQueue {
             return false;
         }
         if (owner.recheck() || actual.version() != job.version() || actual.removal() != job.removal()) {
-            record(job.atomId());
+            record(job.atomId(), actual, sameBootstrap);
             return false;
         }
         return owner.active() && !owner.quarantined();

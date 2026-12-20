@@ -2,43 +2,44 @@ package com.aether.aether_backend.common.config;
 
 import static org.mockito.Mockito.*;
 
-import java.util.List;
-
 import org.junit.jupiter.api.Test;
 
-import com.aether.aether_backend.domain.ContentType;
-import com.aether.aether_backend.domain.KnowledgeAtom;
-import com.aether.aether_backend.service.embedding.FingerprintEmbeddingClient;
-
-import com.aether.aether_backend.repository.KnowledgeAtomRepository;
-import com.aether.aether_backend.service.embedding.EmbeddingClient;
+import com.aether.aether_backend.service.DiscoveryWorkQueue;
 import com.aether.aether_backend.service.vectorstore.VectorStore;
 
 class EmbeddingIndexInitializerTest {
+    private final DiscoveryWorkQueue queue = mock(DiscoveryWorkQueue.class);
+    private final VectorStore store = mock(VectorStore.class);
+    private final EmbeddingIndexInitializer initializer = new EmbeddingIndexInitializer(queue, store);
+
     @Test
-    void shortNotesDoNotStopTheRestOfTheBootIndex() {
-        var atoms = mock(KnowledgeAtomRepository.class);
-        var store = mock(VectorStore.class);
-        var shortNote = new KnowledgeAtom.Builder("索引", ContentType.TEXT).build();
-        shortNote.setId(1L);
-        var next = new KnowledgeAtom.Builder("一篇可以被检索的笔记", ContentType.TEXT).build();
-        next.setId(2L);
-        when(atoms.findAll()).thenReturn(List.of(shortNote, next));
-        var model = new FingerprintEmbeddingClient();
-        new EmbeddingIndexInitializer(atoms, model, store).indexExistingAtoms();
+    void followsCommittedPageCursorsUpToOneFixedUpperBound() {
+        when(queue.bootstrapUpperBound()).thenReturn(900L);
+        when(queue.enqueueBootstrapPage(0, 900)).thenReturn(151L);
+        when(queue.enqueueBootstrapPage(151, 900)).thenReturn(899L);
+        when(queue.enqueueBootstrapPage(899, 900)).thenReturn(900L);
+        initializer.indexExistingAtoms();
+        verify(queue).bootstrapUpperBound();
+        verify(queue).enqueueBootstrapPage(0, 900);
+        verify(queue).enqueueBootstrapPage(151, 900);
+        verify(queue).enqueueBootstrapPage(899, 900);
         verify(store).size();
-        verify(store).upsert(eq(2L), any(float[].class));
-        verifyNoMoreInteractions(store);
+        verifyNoMoreInteractions(store, queue);
+    }
+
+    @Test
+    void doesNotAssumeANonemptyCollectionCanBeOverwritten() {
+        when(store.size()).thenReturn(1);
+        initializer.indexExistingAtoms();
+        verify(store).size();
+        verifyNoMoreInteractions(store, queue);
     }
 
     @Test
     void unavailableIndexDoesNotTriggerRebuildOrBlockBoot() {
-        var atoms = mock(KnowledgeAtomRepository.class);
-        var model = mock(EmbeddingClient.class);
-        var store = mock(VectorStore.class);
         when(store.size()).thenThrow(new IllegalStateException("unavailable"));
-        new EmbeddingIndexInitializer(atoms, model, store).indexExistingAtoms();
+        initializer.indexExistingAtoms();
         verify(store).size();
-        verifyNoMoreInteractions(store, atoms, model);
+        verifyNoMoreInteractions(store, queue);
     }
 }

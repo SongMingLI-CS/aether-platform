@@ -56,7 +56,12 @@ public class DiscoveryWorker {
                     return true;
                 }
                 touchedVector = true;
-                if (discovery.index(job.atomId(), vector)) {
+                boolean searchable = discovery.index(job.atomId(), vector);
+                if (job.indexOnly()) {
+                    queue.finish(job, true, () -> {});
+                    return true;
+                }
+                if (searchable) {
                     if (!queue.indexed(job)) return true;
                     hits = discovery.search(vector);
                 } else {

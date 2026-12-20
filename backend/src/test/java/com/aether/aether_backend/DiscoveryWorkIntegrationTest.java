@@ -23,6 +23,7 @@ import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import com.aether.aether_backend.common.config.EmbeddingIndexInitializer;
 import com.aether.aether_backend.domain.ContentType;
 import com.aether.aether_backend.dto.AtomCreateRequest;
 import com.aether.aether_backend.dto.AtomUpdateRequest;
@@ -48,6 +49,7 @@ class DiscoveryWorkIntegrationTest {
 
     @Autowired private DiscoveryWorkQueue queue;
     @Autowired private DiscoveryWorker worker;
+    @Autowired private EmbeddingIndexInitializer initializer;
     @Autowired private KnowledgeConnectionService connections;
     @Autowired private KnowledgeConnectionRepository pairs;
     @MockitoSpyBean private VectorStore index;
@@ -338,5 +340,121 @@ class DiscoveryWorkIntegrationTest {
         expire(first);
         assertThat(worker.runOne()).isTrue();
         assertThat(index.size()).isOne();
+    }
+
+    private long historical(String text) {
+        long id = create(text);
+        // A note that existed before durable discovery was introduced.
+        jdbc.update("DELETE FROM discovery_work WHERE atom_id=?", id);
+        return id;
+    }
+
+    @Test
+    void interruptedBootIndexResumesMissingPointsEvenWhenTheStoreIsNoLongerEmpty() {
+        long a = historical("synthetic historical note that has a useful fingerprint");
+        long b = historical("synthetic historical note that has a useful fingerprint");
+        long c = historical("索引");
+        initializer.indexExistingAtoms();
+        assertThat(count(a) + count(b) + count(c)).isEqualTo(3);
+        assertThat(index.size()).isZero();
+        assertThat(worker.runOne()).isTrue();
+        assertThat(index.size()).isOne();
+        var interrupted = queue.claim().orElseThrow();
+        assertThat(interrupted.atomId()).isEqualTo(b);
+        expire(b);
+        initializer.indexExistingAtoms();
+        assertThat(count(a)).isZero();
+        assertThat(count(b) + count(c)).isEqualTo(2);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(worker.runOne()).isTrue();
+        assertThat(worker.runOne()).isFalse();
+        assertThat(index.size()).isEqualTo(2);
+        assertThat(pairs.findByAtomPair(a, b)).isEmpty();
+    }
+
+    @Test
+    void startupPreservesClaimedQuarantinedAndDeletedWorkAndSkipsDeletedHistory() {
+        long inflight = create("existing vector job with an active lease");
+        var lease = queue.claim().orElseThrow();
+        long paused = create("quarantined synthetic job");
+        jdbc.update("UPDATE discovery_work SET attempts=3, quarantined=1 WHERE atom_id=?", paused);
+        long removed = create("deleted before reindex");
+        atoms.delete(removed, 0L);
+        long hidden = historical("already removed from the old index");
+        atoms.delete(hidden, 0L);
+        jdbc.update("DELETE FROM discovery_work WHERE atom_id=?", hidden);
+        long historical = historical("only this note needs new work");
+        initializer.indexExistingAtoms();
+        initializer.indexExistingAtoms();
+        assertThat(queue.current(lease)).isTrue();
+        assertThat(count(inflight)).isOne();
+        assertThat(count(historical)).isOne();
+        assertThat(count(hidden)).isZero();
+        assertThat(jdbc.queryForObject("SELECT attempts FROM discovery_work WHERE atom_id=? AND quarantined=1", Integer.class, paused)).isEqualTo(3);
+        assertThat(jdbc.queryForObject("SELECT work_kind FROM discovery_work WHERE atom_id=?", String.class, removed)).isEqualTo("REMOVE");
+        assertThat(index.size()).isZero();
+    }
+
+    @Test
+    void failedBootstrapDoesNotBlockOtherNotesOrResetItsOwnBackoff() {
+        long first = historical("failed synthetic import");
+        long second = historical("synthetic following item with another fingerprint");
+        org.mockito.Mockito.doThrow(new IllegalStateException("fixture failure")).doCallRealMethod()
+                .when(index).upsert(org.mockito.ArgumentMatchers.eq(first), org.mockito.ArgumentMatchers.any(float[].class));
+        initializer.indexExistingAtoms();
+        assertThat(worker.runOne()).isTrue();
+        assertThat(count(first)).isOne();
+        initializer.indexExistingAtoms();
+        assertThat(jdbc.queryForObject("SELECT attempts FROM discovery_work WHERE atom_id=?", Integer.class, first)).isOne();
+        assertThat(worker.runOne()).isTrue();
+        assertThat(count(second)).isZero();
+        assertThat(index.size()).isOne();
+        expire(first);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(index.size()).isEqualTo(2);
+        assertThat(count(first)).isZero();
+    }
+
+    @Test
+    void editingABootstrapCandidatePromotesItToRegularDiscovery() {
+        String text = "historical and revised text share the same useful fingerprint";
+        long first = historical(text);
+        long second = historical("old unrelated note");
+        initializer.indexExistingAtoms();
+        atoms.update(second, new AtomUpdateRequest(text, null), 0L);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(worker.runOne()).isTrue();
+        assertThat(worker.runOne()).isFalse();
+        assertThat(pairs.findByAtomPair(first, second)).isPresent();
+    }
+
+    @Test
+    void pageBoundaryDoesNotSkipOrReadBeyondTheStartupSnapshot() {
+        long first = historical("first historical point");
+        long last = first;
+        for (int i = 0; i < 128; ++i) last = historical("historical synthetic note " + i);
+        long upper = queue.bootstrapUpperBound();
+        long outside = historical("created after snapshot");
+        long middle = queue.enqueueBootstrapPage(0, upper);
+        assertThat(middle).isLessThan(last);
+        assertThat(count(first)).isOne();
+        assertThat(count(last)).isZero();
+        assertThat(queue.enqueueBootstrapPage(middle, upper)).isEqualTo(upper);
+        assertThat(count(last)).isOne();
+        assertThat(count(outside)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM discovery_work WHERE index_only=1", Integer.class)).isEqualTo(129);
+    }
+
+    @Test
+    void oldPointsWarmBeforeANewerDiscoveryAndNeverReplaceUserDecisions() {
+        String text = "old and new notes about a reproducible demonstration";
+        long prior = historical(text);
+        long recent = create(text);
+        initializer.indexExistingAtoms();
+        assertThat(worker.runOne()).isTrue();
+        assertThat(count(prior)).isZero();
+        assertThat(count(recent)).isOne();
+        assertThat(worker.runOne()).isTrue();
+        assertThat(pairs.findByAtomPair(prior, recent)).isPresent();
     }
 }

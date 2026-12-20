@@ -1,7 +1,5 @@
 package com.aether.aether_backend.common.config;
 
-import java.util.List;
-
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -9,30 +7,24 @@ import org.springframework.context.event.EventListener;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
-import com.aether.aether_backend.domain.KnowledgeAtom;
-import com.aether.aether_backend.repository.KnowledgeAtomRepository;
-import com.aether.aether_backend.service.embedding.EmbeddingClient;
+import com.aether.aether_backend.service.DiscoveryWorkQueue;
 import com.aether.aether_backend.service.vectorstore.VectorStore;
 
 /**
- * Boot-time indexer: ensures all existing (non-deleted) atoms are embedded and
- * present in the vector store so the discovery pipeline can find them. The
- * vector store is in-memory by default, so this runs on every startup.
+ * Plan an empty-store warm-up before the scheduled worker starts. No model call
+ * or note body is needed during startup. Committed pages can be replayed, and
+ * unfinished work survives a process restart even after the first vector lands.
  */
 @Component
 public class EmbeddingIndexInitializer {
 
     private static final Logger log = LoggerFactory.getLogger(EmbeddingIndexInitializer.class);
 
-    private final KnowledgeAtomRepository atomRepository;
-    private final EmbeddingClient embeddingClient;
+    private final DiscoveryWorkQueue queue;
     private final VectorStore vectorStore;
 
-    public EmbeddingIndexInitializer(KnowledgeAtomRepository atomRepository,
-                                     EmbeddingClient embeddingClient,
-                                     VectorStore vectorStore) {
-        this.atomRepository = atomRepository;
-        this.embeddingClient = embeddingClient;
+    public EmbeddingIndexInitializer(DiscoveryWorkQueue queue, VectorStore vectorStore) {
+        this.queue = queue;
         this.vectorStore = vectorStore;
     }
 
@@ -42,7 +34,7 @@ public class EmbeddingIndexInitializer {
         final int existing;
         try {
             existing = vectorStore.size();
-        } catch (IllegalStateException unavailable) {
+        } catch (IllegalStateException | org.springframework.web.client.RestClientException unavailable) {
             log.warn("Vector metadata unavailable or incompatible. Boot indexing skipped, text search is available.");
             return;
         }
@@ -50,22 +42,13 @@ public class EmbeddingIndexInitializer {
             log.info("Vector store already contains {} item(s); skip boot index.", existing);
             return;
         }
-        List<KnowledgeAtom> atoms = atomRepository.findAll();
-        int indexed = 0;
-        for (KnowledgeAtom atom : atoms) {
-            try {
-                float[] vector = embeddingClient.embed(atom.getContentText());
-                if (VectorStore.hasSignal(vector)) {
-                    vectorStore.upsert(atom.getId(), vector);
-                    indexed++;
-                }
-            } catch (IllegalStateException | org.springframework.web.client.RestClientException invalid) {
-                log.warn("Boot indexing stopped at atom {} ({}). Text search is available.",
-                        atom.getId(), invalid.getClass().getSimpleName());
-                return;
-            }
+        long through = queue.bootstrapUpperBound();
+        long cursor = 0L;
+        while (cursor < through) {
+            long next = queue.enqueueBootstrapPage(cursor, through);
+            if (next <= cursor || next > through) throw new IllegalStateException("Invalid bootstrap cursor");
+            cursor = next;
         }
-        log.info("Vector store boot index complete: {} atom(s) embedded ({} dims).",
-                indexed, embeddingClient.dimensions());
+        log.info("Empty vector store: queued missing historical work through atom {}.", through);
     }
 }
