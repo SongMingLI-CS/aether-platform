@@ -65,14 +65,18 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
   const queryVersion = useRef(0)
 
   const [expandedId, setExpandedId] = useState<number | null>(null)
-  const [connections, setConnections] = useState<ConnectionResponse[]>([])
-  const [connLoading, setConnLoading] = useState(false)
+  const [edgeRevision, setEdgeRevision] = useState(0)
+  const [connectionPage, setConnectionPage] = useState<{
+    atomId: number; revision: number; rows: ConnectionResponse[] | null
+  }>()
+  // Only a successful read of the current row can establish an empty list.
+  const connections = connectionPage?.atomId === expandedId && connectionPage.revision === edgeRevision
+    ? connectionPage.rows : undefined
 
   const [dragId, setDragId] = useState<number | null>(null)
   const [dropTargetId, setDropTargetId] = useState<number | null>(null)
 
   const [snack, setSnack] = useState<Snackbar | null>(null)
-  const [edgeRevision, setEdgeRevision] = useState(0)
   const linking = useConnectionSelection(readOnly, message => showSnack({ message }))
   const resetLink = linking.reset
   const snackTimer = useRef<number | null>(null)
@@ -235,16 +239,15 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
 
   useEffect(() => {
     if (expandedId == null) {
-      setConnections([])
+      setConnectionPage(undefined)
       return
     }
     let active = true
-    setConnLoading(true)
-    setConnections([])
-    listAtomConnections(expandedId, { page: 0, size: 10 })
-      .then((data) => { if (active) setConnections(data.content) })
-      .catch(() => { if (active) setConnections([]) })
-      .finally(() => { if (active) setConnLoading(false) })
+    const show = (rows: ConnectionResponse[] | null) => {
+      if (active) setConnectionPage({ atomId: expandedId, revision: edgeRevision, rows })
+    }
+    void listAtomConnections(expandedId, { page: 0, size: 10 })
+      .then(data => show(data.content), () => show(null))
     return () => { active = false }
   }, [expandedId, edgeRevision])
 
@@ -430,7 +433,16 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
           <SkeletonList rows={6} />
         ) : error && !atoms.length ? null : atoms.length === 0 ? (
           <EmptyState>
-            <span>{t('atoms.empty')}</span>
+            {debouncedKeyword.trim() || contentType ? (
+              <>
+                <span role="status">{t('atoms.noMatches')}</span>
+                <button type="button" className="btn" onClick={() => {
+                  setKeyword('')
+                  setDebouncedKeyword('')
+                  setContentType('')
+                }}>{t('atoms.clearFilters')}</button>
+              </>
+            ) : <span>{t('atoms.empty')}</span>}
           </EmptyState>
         ) : (
           <div ref={parentRef} className="virtual-list">
@@ -484,9 +496,10 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
                             <LinkIcon size={16} />
                             {linking.sourceId && linking.sourceId !== atom.id ? t('connections.pick') : t('connections.start')}
                           </button>}
-                          <button className="btn ghost" onClick={() => toggleExpand(atom.id)}>
+                          <button type="button" className="btn ghost" aria-expanded={expandedId === atom.id}
+                            onClick={() => toggleExpand(atom.id)}>
                             {expandedId === atom.id ? <ChevronUpIcon size={16} /> : <ChevronDownIcon size={16} />}
-                            {expandedId === atom.id ? t('atoms.collapse') : t('atoms.connections')}
+                            {expandedId === atom.id ? t('atoms.collapse') : t('atoms.viewConnections')}
                           </button>
                           <button
                             className="btn danger square"
@@ -501,8 +514,15 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
                       </div>
                       {expandedId === atom.id && (
                         <div className="conn-list">
-                          {connLoading ? (
+                          {connections === undefined ? (
                             <div className="empty">{t('atoms.loadingConnections')}</div>
+                          ) : connections === null ? (
+                            <div className="error">
+                              <span role="alert">{t('atoms.connectionsFailed')}</span>
+                              <button type="button" className="btn" onClick={() => setEdgeRevision(n => n + 1)}>
+                                {t('atoms.retryConnections')}
+                              </button>
+                            </div>
                           ) : connections.length === 0 ? (
                             <div className="empty">{t('atoms.noConnections')}</div>
                           ) : (
