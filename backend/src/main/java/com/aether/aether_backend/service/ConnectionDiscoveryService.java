@@ -1,9 +1,10 @@
 package com.aether.aether_backend.service;
 
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
-import java.util.function.LongPredicate;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import org.slf4j.Logger;
@@ -12,6 +13,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import com.aether.aether_backend.domain.ConnectionStatus;
@@ -45,6 +48,7 @@ public class ConnectionDiscoveryService {
     private final VectorStore vectorStore;
     private final ApplicationEventPublisher eventPublisher;
     private final TransactionTemplate maintenance;
+    private final DiscoveryWorkQueue work;
 
     @Value("${aether.discovery.min-similarity:0.6}")
     private double minSimilarity;
@@ -57,7 +61,8 @@ public class ConnectionDiscoveryService {
                                       EmbeddingClient embeddingClient,
                                       VectorStore vectorStore,
                                       ApplicationEventPublisher eventPublisher,
-                                      PlatformTransactionManager transactions) {
+                                      PlatformTransactionManager transactions, DiscoveryWorkQueue work) {
+        this.work = work;
         this.maintenance = new TransactionTemplate(transactions);
         this.atomRepository = atomRepository;
         this.connectionRepository = connectionRepository;
@@ -67,12 +72,22 @@ public class ConnectionDiscoveryService {
     }
 
     /** Explicit single-atom path for tests and offline maintenance. */
+    @Transactional(propagation = Propagation.NEVER)
     public void processAtom(long atomId) {
         KnowledgeAtom atom = atomRepository.findById(atomId).orElse(null);
         if (atom == null) return;
         Long version = atom.getVersion();
         float[] vector = embed(atom);
-        if (!index(atomId, vector)) return;
+        boolean confirmed = false;
+        try {
+            boolean searchable = index(atomId, atom.getTextRevision(), vector);
+            confirmed = true;
+            if (!searchable) return;
+        } finally {
+            // A concurrent edit or delete may have already finished its own
+            // worker. Cover an empty result, zero-vector removal and lost ACKs.
+            work.afterMaintenanceWrite(atomId, version, confirmed);
+        }
         // External embedding, index and search I/O must not extend the write
         // transaction. Publish the inserted suggestions and revision together.
         List<ScoredAtom> hits = search(vector);
@@ -83,9 +98,10 @@ public class ConnectionDiscoveryService {
             var locked = atomRepository.lockVisibleEndpoints(ids);
             if (locked.stream().noneMatch(row -> row.id() == atomId
                     && Objects.equals(row.version(), version))) return;
-            var visible = new HashSet<Long>();
-            locked.forEach(row -> visible.add(row.id()));
-            saveSuggestions(atomId, hits, visible::contains);
+            var revisions = new HashMap<Long, Long>();
+            locked.forEach(row -> revisions.put(row.id(), row.textRevision()));
+            saveSuggestions(atomId, hits, hit -> revisions.containsKey(hit.atomId())
+                    && hit.matches(revisions.get(hit.atomId())));
         });
     }
 
@@ -97,12 +113,12 @@ public class ConnectionDiscoveryService {
         vectorStore.remove(atomId);
     }
 
-    boolean index(long atomId, float[] vector) {
+    boolean index(long atomId, long textRevision, float[] vector) {
         if (!VectorStore.hasSignal(vector)) {
             remove(atomId);
             return false;
         }
-        vectorStore.upsert(atomId, vector);
+        vectorStore.upsert(atomId, textRevision, vector);
         return true;
     }
 
@@ -116,14 +132,14 @@ public class ConnectionDiscoveryService {
         return matches.size() > limit ? matches.subList(0, limit) : matches;
     }
 
-    void saveSuggestions(long atomId, List<ScoredAtom> hits, LongPredicate candidateReady) {
+    void saveSuggestions(long atomId, List<ScoredAtom> hits, Predicate<ScoredAtom> candidateReady) {
         var seen = new HashSet<Long>();
         int created = 0;
         int skipped = 0;
         for (ScoredAtom hit : hits) {
             if (created >= topK) break;
             if (hit.atomId() == atomId || !Double.isFinite(hit.score()) || hit.score() <= 0 ||
-                    hit.score() < minSimilarity || !seen.add(hit.atomId()) || !candidateReady.test(hit.atomId())) {
+                    hit.score() < minSimilarity || !seen.add(hit.atomId()) || !candidateReady.test(hit)) {
                 continue;
             }
             // Defensive: ignore hits whose atom no longer exists (e.g. soft-deleted).

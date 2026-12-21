@@ -41,11 +41,13 @@ import com.aether.aether_backend.service.KnowledgeConnectionService;
 import com.aether.aether_backend.domain.ConnectionStatus;
 import com.aether.aether_backend.repository.KnowledgeConnectionRepository;
 import com.aether.aether_backend.service.KnowledgeAtomService;
+import com.aether.aether_backend.service.vectorstore.ScoredAtom;
 import com.aether.aether_backend.service.vectorstore.VectorStore;
 
 @SpringBootTest
 @Testcontainers
-@TestPropertySource(properties = { "aether.discovery.worker.enabled=false", "aether.discovery.worker.max-attempts=3" })
+@TestPropertySource(properties = { "aether.discovery.worker.enabled=false", "aether.discovery.worker.max-attempts=3",
+        "aether.embedding.provider=fingerprint", "aether.vectorstore.provider=memory" })
 class DiscoveryWorkIntegrationTest {
     @Container
     @ServiceConnection
@@ -224,7 +226,7 @@ class DiscoveryWorkIntegrationTest {
         // Simulate process exit after writing the point and before committing a pair.
         float[] vector = new float[embedding.dimensions()];
         vector[0] = 1f;
-        index.upsert(b, vector);
+        index.upsert(b, 0L, vector);
         expire(b);
         assertThat(worker.runOne()).isTrue();
         assertThat(worker.runOne()).isFalse();
@@ -349,6 +351,103 @@ class DiscoveryWorkIntegrationTest {
     }
 
     @Test
+    void aSearchCannotPublishAnOldScoreAfterTheCandidateWasFullyReindexed() throws Exception {
+        // Each three-letter string has one local fingerprint gram, in a different bucket.
+        long candidate = create("aaa");
+        assertThat(worker.runOne()).isTrue();
+        assertThat(count(candidate)).isZero();
+        long source = create("aaa");
+        long previous = catalogueVersion();
+        var searched = new CompletableFuture<List<ScoredAtom>>();
+        var release = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            @SuppressWarnings("unchecked")
+            var hits = (List<ScoredAtom>) call.callRealMethod();
+            // Only the first search waits. The candidate's own rebuild must finish.
+            if (searched.complete(hits) && !release.await(20, TimeUnit.SECONDS)) {
+                throw new AssertionError("candidate reindex stalled");
+            }
+            return hits;
+        }).when(index).search(org.mockito.ArgumentMatchers.any(float[].class), org.mockito.ArgumentMatchers.anyInt());
+
+        var delayed = CompletableFuture.supplyAsync(worker::runOne);
+        try {
+            assertThat(searched.get(15, TimeUnit.SECONDS))
+                    .anyMatch(hit -> hit.atomId() == candidate && hit.score() > 0.99);
+            atoms.update(candidate, new AtomUpdateRequest("bbb", null), 0L);
+            assertThat(count(candidate)).isOne();
+            assertThat(worker.runOne()).isTrue();
+            assertThat(count(candidate)).isZero();
+            assertThat(index.search(embedding.embed("aaa"), 2))
+                    .anyMatch(hit -> hit.atomId() == candidate && hit.score() == 0.0);
+            assertThat(pairs.findByAtomPair(candidate, source)).isEmpty();
+        } finally {
+            release.countDown();
+            assertThat(delayed.get(15, TimeUnit.SECONDS)).isTrue();
+        }
+
+        assertThat(pairs.findByAtomPair(candidate, source))
+                .as("the delayed score belonged to the previous candidate text").isEmpty();
+        // A fresh search may run immediately or be handed to a durable retry.
+        if (count(source) != 0) {
+            runUnleasedRepair(source, 0L, "INDEX");
+        }
+        assertThat(count(candidate) + count(source)).isZero();
+        assertThat(pairs.findByAtomPair(candidate, source)).isEmpty();
+        assertThat(catalogueVersion()).isEqualTo(previous + 1);
+    }
+
+    @Test
+    void aLateMaintenanceUpsertCannotLeaveADeletedPointAfterRemovalCompleted() throws Exception {
+        long id = create("synthetic point removed while maintenance is delayed");
+        assertThat(worker.runOne()).isTrue();
+        assertThat(count(id)).isZero();
+        assertThat(index.size()).isOne();
+        long previous = catalogueVersion();
+        var writing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            writing.countDown();
+            if (!release.await(20, TimeUnit.SECONDS)) throw new AssertionError("removal stalled");
+            return call.callRealMethod();
+        }).when(index).upsert(org.mockito.ArgumentMatchers.eq(id), org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.any(float[].class));
+
+        var delayed = CompletableFuture.runAsync(() -> maintenance.processAtom(id));
+        try {
+            assertThat(writing.await(15, TimeUnit.SECONDS)).isTrue();
+            atoms.delete(id, 0L);
+            assertThat(jdbc.queryForObject("SELECT work_kind FROM discovery_work WHERE atom_id=?",
+                    String.class, id)).isEqualTo("REMOVE");
+            assertThat(worker.runOne()).isTrue();
+            assertThat(count(id)).isZero();
+            assertThat(index.size()).isZero();
+        } finally {
+            release.countDown();
+            delayed.get(15, TimeUnit.SECONDS);
+        }
+
+        // Either synchronous cleanup or a durable repair must undo the late write.
+        if (count(id) != 0) {
+            runUnleasedRepair(id, 1L, "REMOVE");
+        }
+        assertThat(index.size()).as("the delayed maintenance write must not resurrect a deleted point").isZero();
+        assertThat(count(id)).isZero();
+        assertThat(catalogueVersion()).isEqualTo(previous + 1);
+    }
+
+    private void runUnleasedRepair(long id, long version, String kind) {
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM discovery_work
+                WHERE atom_id=? AND target_version=? AND work_kind=? AND lease_id IS NULL AND quarantined=0
+                """, Integer.class, id, version, kind)).isOne();
+        // Advance only an unleased retry's deadline. Never steal a live lease.
+        expire(id);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(count(id)).isZero();
+    }
+
+    @Test
     void stalePointForAPendingEditOrDeletionCannotCreateASuggestion() {
         String text = "旧的向量仍可被搜索到，待处理的改动或删除必须阻止关联。";
         long first = create(text);
@@ -426,7 +525,8 @@ class DiscoveryWorkIntegrationTest {
         long first = historical("failed synthetic import");
         long second = historical("synthetic following item with another fingerprint");
         org.mockito.Mockito.doThrow(new IllegalStateException("fixture failure")).doCallRealMethod()
-                .when(index).upsert(org.mockito.ArgumentMatchers.eq(first), org.mockito.ArgumentMatchers.any(float[].class));
+                .when(index).upsert(org.mockito.ArgumentMatchers.eq(first), org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.any(float[].class));
         initializer.indexExistingAtoms();
         assertThat(worker.runOne()).isTrue();
         assertThat(count(first)).isOne();
@@ -545,7 +645,11 @@ class DiscoveryWorkIntegrationTest {
         long previous = catalogueVersion();
         snapshot().executeWithoutResult(outer -> {
             assertThat(pairs.findByAtomPair(a, b)).isEmpty();
-            Long suggested = independent().execute(inner -> {
+            // Simulate another caller with no surrounding transaction. The
+            // maintenance entry point must never index an uncommitted edit.
+            var otherCaller = new TransactionTemplate(transactions);
+            otherCaller.setPropagationBehavior(TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+            Long suggested = otherCaller.execute(inner -> {
                 maintenance.processAtom(b);
                 var pair = pairs.findByAtomPair(a, b).orElseThrow();
                 assertThat(pair.getOrigin()).isEqualTo(ConnectionOrigin.AUTO);
@@ -807,5 +911,158 @@ class DiscoveryWorkIntegrationTest {
         }
         writer.get(10, TimeUnit.SECONDS);
         assertThat(catalogueVersion()).isGreaterThan(previous);
+    }
+
+    @Test
+    void metadataEditsKeepTheTextRevisionButAChangeAndRevertAdvanceItTwice() {
+        long a = create("aaa");
+        assertThat(worker.runOne()).isTrue();
+        atoms.update(a, new AtomUpdateRequest(null, ContentType.MARKDOWN), 0L);
+        assertThat(count(a)).isZero();
+        assertThat(atoms.getById(a).getTextRevision()).isZero();
+        long b = create("aaa");
+        assertThat(worker.runOne()).isTrue();
+        assertThat(pairs.findByAtomPair(a, b)).isPresent();
+        atoms.update(a, new AtomUpdateRequest("bbb", null), 1L);
+        atoms.update(a, new AtomUpdateRequest("aaa", null), 2L);
+        assertThat(atoms.getById(a).getTextRevision()).isEqualTo(2);
+        assertThat(pairs.findByAtomPair(a, b)).isEmpty();
+        assertThat(worker.runOne()).isTrue();
+        assertThat(pairs.findByAtomPair(a, b)).isPresent();
+        assertThat(index.search(embedding.embed("aaa"), 2)).anyMatch(hit -> hit.atomId() == a && hit.matches(2L));
+    }
+
+    @Test
+    void legacyHitsQueueOnlyMissingWorkAndDoNotStealALeaseOrQuarantine() {
+        long idle = create("idle note");
+        assertThat(worker.runOne()).isTrue();
+        long busy = create("leased note");
+        var lease = queue.claim().orElseThrow();
+        long held = create("quarantined note");
+        jdbc.update("UPDATE discovery_work SET quarantined=1,attempts=3 WHERE atom_id=?", held);
+        long source = create("synthetic search");
+        org.mockito.Mockito.doReturn(List.of(new ScoredAtom(idle, 0.99, null),
+                new ScoredAtom(busy, 0.98, null), new ScoredAtom(held, 0.97, null)))
+                .when(index).search(org.mockito.ArgumentMatchers.any(float[].class), org.mockito.ArgumentMatchers.anyInt());
+        assertThat(worker.runOne()).isTrue();
+        assertThat(count(source)).isZero();
+        assertThat(pairs.count()).isZero();
+        assertThat(jdbc.queryForObject("SELECT index_only FROM discovery_work WHERE atom_id=?",
+                Boolean.class, idle)).isTrue();
+        assertThat(queue.current(lease)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT attempts FROM discovery_work WHERE atom_id=? AND quarantined=1",
+                Integer.class, held)).isEqualTo(3);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(count(idle)).isZero();
+        assertThat(queue.current(lease)).isTrue();
+    }
+
+    @Test
+    void uncertainMaintenanceWriteRepairsOnceAndPreservesANewerLease() {
+        long a = create("maintenance point to repair");
+        assertThat(worker.runOne()).isTrue();
+        org.mockito.Mockito.doThrow(new IllegalStateException("unknown outcome")).doCallRealMethod()
+                .when(index).upsert(org.mockito.ArgumentMatchers.eq(a), org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.any(float[].class));
+        assertThatThrownBy(() -> maintenance.processAtom(a)).isInstanceOf(IllegalStateException.class);
+        assertThat(count(a)).isOne();
+        runUnleasedRepair(a, 0L, "INDEX");
+        atoms.update(a, new AtomUpdateRequest("another revision", null), 0L);
+        var lease = queue.claim().orElseThrow();
+        queue.afterMaintenanceWrite(a, 0L, true);
+        assertThat(queue.current(lease)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM discovery_work WHERE atom_id=? AND lease_id=? AND recheck=1",
+                Integer.class, a, lease.token())).isOne();
+        assertThat(queue.finish(lease, true, () -> { throw new AssertionError("stale suggestions"); })).isFalse();
+        runUnleasedRepair(a, 1L, "INDEX");
+    }
+
+    @Test
+    void maintenanceMustNotWriteVectorsFromAnUncommittedEdit() {
+        long id = create("aaa");
+        assertThat(worker.runOne()).isTrue();
+        assertThatThrownBy(() -> snapshot().executeWithoutResult(tx -> {
+            tx.setRollbackOnly();
+            atoms.update(id, new AtomUpdateRequest("bbb", null), 0L);
+            maintenance.processAtom(id);
+        })).isInstanceOf(org.springframework.transaction.IllegalTransactionStateException.class);
+        assertThat(count(id)).isZero();
+        assertThat(atoms.getById(id).getContentText()).isEqualTo("aaa");
+        assertThat(index.search(embedding.embed("aaa"), 1)).anyMatch(hit -> hit.atomId() == id
+                && hit.matches(0L) && hit.score() > 0.99);
+    }
+
+    @Test
+    void anUpgradeResumesOnANonemptyIndexWithoutTakingOverExistingJobs() {
+        long already = historical("previously refreshed");
+        index.upsert(already, 0L, embedding.embed("previously refreshed"));
+        long legacy = historical("legacy point stored without provenance");
+        long gone = create("deleted");
+        atoms.delete(gone, 0L);
+        long held = create("quarantined");
+        jdbc.update("UPDATE discovery_work SET quarantined=1,attempts=3 WHERE atom_id=?", held);
+        long later = historical("outside the upgrade snapshot");
+        jdbc.update("INSERT INTO vector_refresh_cursor VALUES(1,?,?)", already, held);
+        try {
+            initializer.indexExistingAtoms();
+            assertThat(count(already)).isZero();
+            assertThat(count(legacy)).isOne();
+            assertThat(count(later)).isZero();
+            assertThat(jdbc.queryForObject("SELECT index_only FROM discovery_work WHERE atom_id=?",
+                    Boolean.class, legacy)).isTrue();
+            assertThat(jdbc.queryForObject("SELECT attempts FROM discovery_work WHERE atom_id=? AND quarantined=1",
+                    Integer.class, held)).isEqualTo(3);
+            assertThat(jdbc.queryForObject("SELECT work_kind FROM discovery_work WHERE atom_id=?",
+                    String.class, gone)).isEqualTo("REMOVE");
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM vector_refresh_cursor", Integer.class)).isZero();
+            assertThat(worker.runOne()).isTrue();
+            assertThat(count(legacy)).isZero();
+            assertThat(index.size()).isEqualTo(2);
+            assertThat(pairs.count()).isZero();
+            initializer.indexExistingAtoms();
+            assertThat(count(legacy)).isZero();
+        } finally {
+            jdbc.update("DELETE FROM vector_refresh_cursor WHERE singleton=1");
+        }
+    }
+
+    @Test
+    void revisionScanCommitsItsCursorAndJobsTogetherAcrossStartupPages() {
+        long first = historical("first old text");
+        long last = first;
+        for (int i = 0; i < 128; i++) last = historical("old text " + i);
+        long outside = historical("later note");
+        jdbc.update("INSERT INTO vector_refresh_cursor VALUES(1,0,?)", last);
+        try {
+            assertThat(queue.enqueueRevisionPage()).isTrue();
+            long cursor = jdbc.queryForObject("SELECT after_id FROM vector_refresh_cursor WHERE singleton=1", Long.class);
+            assertThat(cursor).isBetween(first, last - 1);
+            assertThat(count(first)).isOne();
+            assertThat(count(last)).isZero();
+            assertThat(queue.enqueueRevisionPage()).isFalse();
+            assertThat(count(last)).isOne();
+            assertThat(count(outside)).isZero();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM vector_refresh_cursor", Integer.class)).isZero();
+            assertThat(queue.enqueueRevisionPage()).isFalse();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM discovery_work WHERE index_only=1", Integer.class)).isEqualTo(129);
+        } finally {
+            jdbc.update("DELETE FROM vector_refresh_cursor WHERE singleton=1");
+        }
+    }
+
+    @Test
+    void anEmptyIndexCoversAnOutstandingUpgradeOnlyAfterTheFullScan() {
+        long first = historical("first old record");
+        long last = historical("last old record");
+        jdbc.update("INSERT INTO vector_refresh_cursor VALUES(1,0,?)", last);
+        try {
+            queue.coveredRevisionScan(first);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM vector_refresh_cursor", Integer.class)).isOne();
+            initializer.indexExistingAtoms();
+            assertThat(count(first) + count(last)).isEqualTo(2);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM vector_refresh_cursor", Integer.class)).isZero();
+        } finally {
+            jdbc.update("DELETE FROM vector_refresh_cursor WHERE singleton=1");
+        }
     }
 }

@@ -49,6 +49,10 @@ public class KnowledgeAtom {
     @Column(nullable = false)
     private Boolean isDeleted;
 
+    // A type-only edit still advances @Version, but its embedding remains valid.
+    @Column(name = "text_revision", nullable = false)
+    private long textRevision;
+
     // Optimistic lock, auto-incremented by JPA on every update
     @Version
     @Column(nullable = false)
@@ -133,7 +137,14 @@ public class KnowledgeAtom {
     }
 
     public void setContentText(String contentText) {
+        if (id != null && !java.util.Objects.equals(this.contentText, contentText)) {
+            textRevision = Math.incrementExact(textRevision);
+        }
         this.contentText = contentText;
+    }
+
+    public long getTextRevision() {
+        return textRevision;
     }
 
     public ContentType getContentType() {

@@ -3,6 +3,7 @@ package com.aether.aether_backend.service;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.stream.Stream;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -60,22 +61,33 @@ public class HybridSearchService {
         }
         int effectiveLimit = clampLimit(limit);
         String q = query.trim();
-        List<Long> vectorRank;
+        List<ScoredAtom> candidates;
         boolean textOnly = false;
         try {
             float[] queryVector = embeddingClient.embed(q);
             textOnly = !VectorStore.hasSignal(queryVector);
             // A rank alone is not evidence of similarity. Never award RRF points for
             // zero overlap or let repeated IDs from a single source vote more than once.
-            vectorRank = textOnly ? List.of() : vectorStore.search(queryVector, effectiveLimit).stream()
+            candidates = textOnly ? List.of() : vectorStore.search(queryVector, effectiveLimit).stream()
                     .filter(hit -> Double.isFinite(hit.score()) && hit.score() > 0)
-                    .map(ScoredAtom::atomId).distinct().toList();
+                    .toList();
         } catch (IllegalStateException | org.springframework.web.client.RestClientException unavailable) {
-            vectorRank = List.of();
+            candidates = List.of();
             textOnly = true;
         }
         List<Long> textRank = atomRepository.fullTextSearchIds(q, effectiveLimit)
                 .stream().map(row -> ((Number) row[0]).longValue()).toList();
+
+        // Hydrate once. Missing or stale vectors do not get an RRF vote and
+        // cannot mask the same atom returned by full text search.
+        var ids = Stream.concat(candidates.stream().map(ScoredAtom::atomId), textRank.stream()).distinct().toList();
+        if (ids.isEmpty()) return new SearchResult(List.of(), textOnly);
+        Map<Long, KnowledgeAtom> byId = atomRepository.findAllById(ids).stream()
+                .collect(Collectors.toMap(KnowledgeAtom::getId, atom -> atom));
+        List<Long> vectorRank = candidates.stream()
+                .filter(hit -> byId.containsKey(hit.atomId()) && hit.matches(byId.get(hit.atomId()).getTextRevision()))
+                .map(ScoredAtom::atomId).distinct().toList();
+        if (!candidates.isEmpty() && vectorRank.isEmpty()) textOnly = true;
 
         // RRF merge (rank 1 contributes 1/(k+1), rank 2 contributes 1/(k+2), ...).
         Map<Long, Double> fused = new LinkedHashMap<>();
@@ -90,9 +102,6 @@ public class HybridSearchService {
             return new SearchResult(List.of(), textOnly);
         }
 
-        // Preserve RRF order (findAllById does not guarantee order).
-        Map<Long, KnowledgeAtom> byId = atomRepository.findAllById(ordered).stream()
-                .collect(Collectors.toMap(KnowledgeAtom::getId, atom -> atom));
         List<SearchHitResponse> result = new ArrayList<>(ordered.size());
         for (Long id : ordered) {
             KnowledgeAtom atom = byId.get(id);

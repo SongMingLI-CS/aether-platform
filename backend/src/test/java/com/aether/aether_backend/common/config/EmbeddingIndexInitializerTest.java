@@ -20,6 +20,7 @@ class EmbeddingIndexInitializerTest {
         when(queue.enqueueBootstrapPage(899, 900)).thenReturn(900L);
         initializer.indexExistingAtoms();
         verify(queue).bootstrapUpperBound();
+        verify(queue).coveredRevisionScan(900L);
         verify(queue).enqueueBootstrapPage(0, 900);
         verify(queue).enqueueBootstrapPage(151, 900);
         verify(queue).enqueueBootstrapPage(899, 900);
@@ -31,6 +32,7 @@ class EmbeddingIndexInitializerTest {
     void doesNotAssumeANonemptyCollectionCanBeOverwritten() {
         when(store.size()).thenReturn(1);
         initializer.indexExistingAtoms();
+        verify(queue).enqueueRevisionPage();
         verify(store).size();
         verifyNoMoreInteractions(store, queue);
     }

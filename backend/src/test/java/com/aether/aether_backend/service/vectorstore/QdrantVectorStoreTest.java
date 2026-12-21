@@ -47,7 +47,7 @@ class QdrantVectorStoreTest {
         var store = new QdrantVectorStore(builder, BASE, COLLECTION);
         for (float[] bad : List.of(new float[0], new float[2], new float[]{Float.NaN, 1},
                 new float[]{1, Float.POSITIVE_INFINITY})) {
-            org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.upsert(1L, bad))
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.upsert(1L, 0L, bad))
                     .isInstanceOf(IllegalStateException.class);
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.search(bad, 1))
                     .isInstanceOf(IllegalStateException.class);
@@ -82,7 +82,7 @@ class QdrantVectorStoreTest {
                         """, MediaType.APPLICATION_JSON));
         var store = new QdrantVectorStore(builder, BASE, COLLECTION);
         assertThat(store.size()).isEqualTo(4);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.upsert(7L, new float[]{1, 0}))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.upsert(7L, 0L, new float[]{1, 0}))
                 .isInstanceOf(IllegalStateException.class);
         server.verify();
     }
@@ -121,7 +121,7 @@ class QdrantVectorStoreTest {
                         MediaType.APPLICATION_JSON));
 
         QdrantVectorStore store = new QdrantVectorStore(builder, BASE, COLLECTION);
-        store.upsert(1L, new float[]{1.0f, 0.0f});
+        store.upsert(1L, 0L, new float[]{1.0f, 0.0f});
 
         List<ScoredAtom> hits = store.search(new float[]{1.0f, 0.0f}, 5);
 
@@ -169,7 +169,7 @@ class QdrantVectorStoreTest {
             server.expect(requestTo(BASE + "/collections/" + COLLECTION + "/points?wait=true"))
                     .andRespond(withSuccess(response, MediaType.APPLICATION_JSON));
             var store = new QdrantVectorStore(builder, BASE, COLLECTION);
-            org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.upsert(9L, new float[]{1, 0}))
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.upsert(9L, 0L, new float[]{1, 0}))
                     .isInstanceOf(IllegalStateException.class);
             server.verify();
         }
@@ -201,6 +201,41 @@ class QdrantVectorStoreTest {
         var store = new QdrantVectorStore(builder, BASE, COLLECTION);
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.remove(17L))
                 .isInstanceOf(IllegalStateException.class);
+        server.verify();
+    }
+
+    @Test
+    void revisionTravelsWithThePointAndOldOrInvalidMetadataIsNeverRevisionZero() {
+        var builder = RestClient.builder();
+        var server = MockRestServiceServer.bindTo(builder).build();
+        String url = BASE + "/collections/" + COLLECTION;
+        server.expect(requestTo(url)).andRespond(withStatus(HttpStatus.NOT_FOUND));
+        server.expect(requestTo(url)).andRespond(withSuccess());
+        server.expect(requestTo(url + "/points?wait=true"))
+                .andExpect(org.springframework.test.web.client.match.MockRestRequestMatchers
+                        .jsonPath("$.points[0].payload.text_revision").value(9))
+                .andRespond(withSuccess("{\"result\":{\"status\":\"completed\"}}", MediaType.APPLICATION_JSON));
+        server.expect(requestTo(url + "/points/search"))
+                .andExpect(org.springframework.test.web.client.match.MockRestRequestMatchers
+                        .jsonPath("$.with_payload[0]").value("text_revision"))
+                .andRespond(withSuccess("""
+                        {"result":[{"id":2,"score":0.92,"payload":{"text_revision":9}},
+                                   {"id":3,"score":0.4,"payload":{}}]}
+                        """, MediaType.APPLICATION_JSON));
+        for (String bad : List.of("-1", "1.5", "\"1\"", "9223372036854775808", "null")) {
+            server.expect(requestTo(url + "/points/search")).andRespond(withSuccess(
+                    "{\"result\":[{\"id\":2,\"score\":0.92,\"payload\":{\"text_revision\":" + bad + "}}]}",
+                    MediaType.APPLICATION_JSON));
+        }
+        var store = new QdrantVectorStore(builder, BASE, COLLECTION);
+        store.upsert(2L, 9L, new float[]{1, 0});
+        var hits = store.search(new float[]{1, 0}, 5);
+        assertThat(hits.getFirst().matches(9L)).isTrue();
+        assertThat(hits.getLast().matches(0L)).isFalse();
+        for (int i = 0; i < 5; i++) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.search(new float[]{1, 0}, 5))
+                    .isInstanceOf(IllegalStateException.class);
+        }
         server.verify();
     }
 }

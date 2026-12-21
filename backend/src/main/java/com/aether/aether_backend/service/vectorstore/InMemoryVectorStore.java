@@ -18,16 +18,19 @@ import org.springframework.stereotype.Component;
 @ConditionalOnProperty(name = "aether.vectorstore.provider", havingValue = "memory", matchIfMissing = true)
 public class InMemoryVectorStore implements VectorStore {
 
-    private final Map<Long, float[]> vectors = new ConcurrentHashMap<>();
+    private record Point(long textRevision, float[] vector) {}
+
+    private final Map<Long, Point> vectors = new ConcurrentHashMap<>();
 
     private volatile int dimensions;
 
     @Override
-    public synchronized void upsert(long atomId, float[] vector) {
+    public synchronized void upsert(long atomId, long textRevision, float[] vector) {
+        if (textRevision < 0) throw new IllegalArgumentException("Negative text revision");
         VectorStore.requireSignal(vector);
         requireDimensions(vector.length);
         dimensions = vector.length;
-        vectors.put(atomId, vector.clone());
+        vectors.put(atomId, new Point(textRevision, vector.clone()));
     }
 
     private void requireDimensions(int length) {
@@ -57,9 +60,10 @@ public class InMemoryVectorStore implements VectorStore {
         requireDimensions(queryVector.length);
         List<ScoredAtom> hits = new ArrayList<>();
         double queryNorm = norm(queryVector);
-        for (Map.Entry<Long, float[]> entry : vectors.entrySet()) {
-            double score = cosine(queryVector, entry.getValue(), queryNorm);
-            hits.add(new ScoredAtom(entry.getKey(), score));
+        for (Map.Entry<Long, Point> entry : vectors.entrySet()) {
+            Point point = entry.getValue();
+            double score = cosine(queryVector, point.vector(), queryNorm);
+            hits.add(new ScoredAtom(entry.getKey(), score, point.textRevision()));
         }
         hits.sort(Comparator.comparingDouble(ScoredAtom::score).reversed());
         return hits.stream().limit(topK).toList();

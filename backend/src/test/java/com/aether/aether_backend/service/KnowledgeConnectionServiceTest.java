@@ -177,6 +177,6 @@ class KnowledgeConnectionServiceTest {
     }
 
     private LockedEndpoint atom(long id, String text) {
-        return new LockedEndpoint(id, 0L, text);
+        return new LockedEndpoint(id, 0L, text, 0L);
     }
 }

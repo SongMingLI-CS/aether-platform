@@ -16,6 +16,7 @@ import org.springframework.transaction.annotation.Transactional;
 import com.aether.aether_backend.domain.event.AtomCreatedEvent;
 import com.aether.aether_backend.domain.event.AtomDeletedEvent;
 import com.aether.aether_backend.domain.event.AtomUpdatedEvent;
+import com.aether.aether_backend.service.vectorstore.ScoredAtom;
 
 /**
  * Durable outbox for the desired vector state. Writers lock the atom before
@@ -112,6 +113,36 @@ public class DiscoveryWorkQueue {
         return end;
     }
 
+    private record Cursor(long after, long through) {}
+
+    /**
+     * One transaction per page. The cursor advances with its jobs, so a crash
+     * or another starting JVM cannot skip a page. Never clear a nonempty index.
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean enqueueRevisionPage() {
+        var cursors = jdbc.query("""
+                SELECT after_id, through_id FROM vector_refresh_cursor
+                WHERE singleton=1 FOR UPDATE
+                """, (rs, n) -> new Cursor(rs.getLong(1), rs.getLong(2)));
+        if (cursors.isEmpty()) return false;
+        var cursor = cursors.getFirst();
+        long next = enqueueBootstrapPage(cursor.after(), cursor.through());
+        if (next <= cursor.after() || next > cursor.through()) throw new IllegalStateException("Invalid refresh cursor");
+        if (next == cursor.through()) {
+            jdbc.update("DELETE FROM vector_refresh_cursor WHERE singleton=1");
+            return false;
+        }
+        jdbc.update("UPDATE vector_refresh_cursor SET after_id=? WHERE singleton=1", next);
+        return true;
+    }
+
+    /** A complete empty-store scan already covered every pre-upgrade atom. */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void coveredRevisionScan(long through) {
+        jdbc.update("DELETE FROM vector_refresh_cursor WHERE singleton=1 AND through_id<=?", through);
+    }
+
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public Optional<Lease> claim() {
         String token = UUID.randomUUID().toString();
@@ -154,17 +185,43 @@ public class DiscoveryWorkQueue {
                 job.atomId(), job.token()) == 1;
     }
 
+    /** Called only with the candidate endpoints already locked by finish. */
     @Transactional(propagation = Propagation.MANDATORY)
-    public boolean candidateReady(long id) {
+    public boolean candidateReady(ScoredAtom hit) {
+        if (hit.textRevision() == null) {
+            // Lazy upgrade of a legacy hit. Do not erase a pending operation,
+            // backoff or quarantine, or start recursive suggestion discovery.
+            jdbc.update("""
+                    INSERT INTO discovery_work(atom_id,target_version,work_kind,available_at,enqueued_at,index_only)
+                    SELECT id,version,'INDEX',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),1
+                    FROM t_knowledge_atom WHERE id=? AND is_deleted=0
+                    ON DUPLICATE KEY UPDATE atom_id=discovery_work.atom_id
+                    """, hit.atomId());
+            return false;
+        }
         return jdbc.queryForObject("""
                 SELECT COUNT(*) FROM t_knowledge_atom a WHERE a.id=? AND a.is_deleted=0
+                AND a.text_revision=?
                 AND NOT EXISTS (
                     SELECT 1 FROM discovery_work w WHERE w.atom_id=a.id
                       AND (w.index_ready=0 OR w.target_version<>a.version OR w.work_kind<>'INDEX'
                            OR w.recheck=1 OR w.quarantined=1 OR w.lease_id IS NULL
                            OR w.available_at<=UTC_TIMESTAMP(6))
                 )
-                """, Integer.class, id) == 1;
+                """, Integer.class, hit.atomId(), hit.textRevision()) == 1;
+    }
+
+    /** Reconcile a direct maintenance write without stealing a current lease. */
+    @Transactional
+    public void afterMaintenanceWrite(long id, Long seenVersion, boolean confirmed) {
+        Target actual = target(id);
+        if (confirmed && !actual.removal() && seenVersion != null && seenVersion == actual.version()) return;
+        jdbc.update("""
+                INSERT INTO discovery_work(atom_id,target_version,work_kind,available_at,enqueued_at,index_only)
+                VALUES(?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),1)
+                ON DUPLICATE KEY UPDATE
+                    recheck=IF(lease_id IS NOT NULL AND quarantined=0,1,recheck)
+                """, id, actual.version(), actual.removal() ? "REMOVE" : "INDEX");
     }
 
     private boolean validOrRepair(Lease job, boolean touchedVector) {

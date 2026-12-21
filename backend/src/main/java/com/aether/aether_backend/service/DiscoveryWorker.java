@@ -56,7 +56,7 @@ public class DiscoveryWorker {
                     return true;
                 }
                 touchedVector = true;
-                boolean searchable = discovery.index(job.atomId(), vector);
+                boolean searchable = discovery.index(job.atomId(), atom.getTextRevision(), vector);
                 if (job.indexOnly()) {
                     queue.finish(job, true, () -> {});
                     return true;

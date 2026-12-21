@@ -49,6 +49,8 @@ class ConnectionDiscoveryServiceTest {
 
     @Mock
     private PlatformTransactionManager transactions;
+    @Mock
+    private DiscoveryWorkQueue work;
 
     @InjectMocks
     private ConnectionDiscoveryService discoveryService;
@@ -64,7 +66,7 @@ class ConnectionDiscoveryServiceTest {
     private void lockEndpoints(Long... ids) {
         var keys = List.of(ids);
         when(atomRepository.lockVisibleEndpoints(keys)).thenReturn(keys.stream()
-                .map(id -> new LockedEndpoint(id, null, "synthetic")).toList());
+                .map(id -> new LockedEndpoint(id, null, "synthetic", 0L)).toList());
     }
 
     @Test
@@ -86,7 +88,7 @@ class ConnectionDiscoveryServiceTest {
         when(atomRepository.findById(2L)).thenReturn(Optional.of(atom));
         when(embeddingClient.embed("new note")).thenReturn(VECTOR);
         when(vectorStore.search(VECTOR, 6))
-                .thenReturn(List.of(new ScoredAtom(1L, 0.92), new ScoredAtom(3L, 0.31)));
+                .thenReturn(List.of(new ScoredAtom(1L, 0.92, 0L), new ScoredAtom(3L, 0.31, 0L)));
         when(atomRepository.findById(1L))
                 .thenReturn(Optional.of(new KnowledgeAtom.Builder("old note", ContentType.TEXT).build()));
         when(connectionRepository.findBySourceAtomIdAndTargetAtomId(1L, 2L)).thenReturn(Optional.empty());
@@ -94,7 +96,7 @@ class ConnectionDiscoveryServiceTest {
 
         discoveryService.processAtom(2L);
 
-        verify(vectorStore).upsert(2L, VECTOR);
+        verify(vectorStore).upsert(2L, 0L, VECTOR);
         verify(connectionRepository).save(any(KnowledgeConnection.class));
         var saved = org.mockito.ArgumentCaptor.forClass(KnowledgeConnection.class);
         verify(connectionRepository).save(saved.capture());
@@ -113,7 +115,7 @@ class ConnectionDiscoveryServiceTest {
         atom.setId(1L);
         when(atomRepository.findById(1L)).thenReturn(Optional.of(atom));
         when(embeddingClient.embed("new note")).thenReturn(VECTOR);
-        when(vectorStore.search(VECTOR, 6)).thenReturn(List.of(new ScoredAtom(2L, 0.9)));
+        when(vectorStore.search(VECTOR, 6)).thenReturn(List.of(new ScoredAtom(2L, 0.9, 0L)));
         when(atomRepository.findById(2L)).thenReturn(Optional.of(new KnowledgeAtom.Builder("x", ContentType.TEXT).build()));
         when(connectionRepository.findBySourceAtomIdAndTargetAtomId(1L, 2L)).thenReturn(Optional.empty());
         when(connectionRepository.save(any(KnowledgeConnection.class))).thenAnswer(inv -> inv.getArgument(0));
@@ -131,7 +133,7 @@ class ConnectionDiscoveryServiceTest {
         when(atomRepository.findById(1L)).thenReturn(Optional.of(atom));
         when(embeddingClient.embed("new note")).thenReturn(VECTOR);
         when(vectorStore.search(VECTOR, 6))
-                .thenReturn(List.of(new ScoredAtom(1L, 0.99), new ScoredAtom(2L, 0.2)));
+                .thenReturn(List.of(new ScoredAtom(1L, 0.99, 0L), new ScoredAtom(2L, 0.2, 0L)));
 
         discoveryService.processAtom(1L);
 
@@ -145,7 +147,7 @@ class ConnectionDiscoveryServiceTest {
         atom.setId(2L);
         when(atomRepository.findById(2L)).thenReturn(Optional.of(atom));
         when(embeddingClient.embed("new note")).thenReturn(VECTOR);
-        when(vectorStore.search(VECTOR, 6)).thenReturn(List.of(new ScoredAtom(1L, 0.9)));
+        when(vectorStore.search(VECTOR, 6)).thenReturn(List.of(new ScoredAtom(1L, 0.9, 0L)));
         when(atomRepository.findById(1L))
                 .thenReturn(Optional.of(new KnowledgeAtom.Builder("x", ContentType.TEXT).build()));
         when(connectionRepository.findBySourceAtomIdAndTargetAtomId(1L, 2L))
@@ -163,7 +165,7 @@ class ConnectionDiscoveryServiceTest {
         atom.setId(1L);
         when(atomRepository.findById(1L)).thenReturn(Optional.of(atom));
         when(embeddingClient.embed("new note")).thenReturn(VECTOR);
-        when(vectorStore.search(VECTOR, 6)).thenReturn(List.of(new ScoredAtom(2L, 0.9)));
+        when(vectorStore.search(VECTOR, 6)).thenReturn(List.of(new ScoredAtom(2L, 0.9, 0L)));
         when(atomRepository.findById(2L)).thenReturn(Optional.empty()); // soft-deleted hit
 
         discoveryService.processAtom(1L);
@@ -184,7 +186,7 @@ class ConnectionDiscoveryServiceTest {
 
         discoveryService.processAtom(99L);
 
-        verify(vectorStore, never()).upsert(anyLong(), any(float[].class));
+        verify(vectorStore, never()).upsert(anyLong(), anyLong(), any(float[].class));
     }
     @Test
     void selfDoesNotConsumeTheOnlyResultAndProvidersCannotExceedTheConfiguredLimit() {
@@ -195,7 +197,7 @@ class ConnectionDiscoveryServiceTest {
         when(atomRepository.findById(1L)).thenReturn(Optional.of(atom));
         when(embeddingClient.embed("current source note")).thenReturn(VECTOR);
         when(vectorStore.search(VECTOR, 2)).thenReturn(List.of(
-                new ScoredAtom(1L, 1.0), new ScoredAtom(2L, 0.95), new ScoredAtom(3L, 0.9)));
+                new ScoredAtom(1L, 1.0, 0L), new ScoredAtom(2L, 0.95, 0L), new ScoredAtom(3L, 0.9, 0L)));
         when(atomRepository.findById(2L)).thenReturn(Optional.of(new KnowledgeAtom.Builder("close", ContentType.TEXT).build()));
         when(connectionRepository.save(any(KnowledgeConnection.class))).thenAnswer(inv -> inv.getArgument(0));
 

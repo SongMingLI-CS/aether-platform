@@ -50,8 +50,8 @@ class HybridSearchServiceTest {
     void nonPositiveOrRepeatedVectorScoresCannotEarnExtraRank() {
         when(embeddingClient.embed("term")).thenReturn(new float[]{1, 0});
         when(vectorStore.search(any(), eq(6))).thenReturn(List.of(
-                new ScoredAtom(4L, 0), new ScoredAtom(3L, -0.4), new ScoredAtom(5L, Double.NaN),
-                new ScoredAtom(1L, 0.8), new ScoredAtom(2L, 0.7), new ScoredAtom(2L, 0.7)));
+                new ScoredAtom(4L, 0, 0L), new ScoredAtom(3L, -0.4, 0L), new ScoredAtom(5L, Double.NaN, 0L),
+                new ScoredAtom(1L, 0.8, 0L), new ScoredAtom(2L, 0.7, 0L), new ScoredAtom(2L, 0.7, 0L)));
         when(atomRepository.fullTextSearchIds("term", 6)).thenReturn(List.of());
         when(atomRepository.findAllById(any())).thenReturn(List.of(atom(1L, "one"), atom(2L, "two"),
                 atom(3L, "three"), atom(4L, "four"), atom(5L, "five")));
@@ -71,7 +71,7 @@ class HybridSearchServiceTest {
     @Test
     void invisibleVectorCandidateDoesNotDisplaceLiveTextHit() {
         when(embeddingClient.embed("term")).thenReturn(new float[]{1f, 0f});
-        when(vectorStore.search(any(), eq(1))).thenReturn(List.of(new ScoredAtom(90L, 0.9)));
+        when(vectorStore.search(any(), eq(1))).thenReturn(List.of(new ScoredAtom(90L, 0.9, 0L)));
         when(atomRepository.fullTextSearchIds("term", 1)).thenReturn(List.<Object[]>of(new Object[]{4L, 1.0}));
         when(atomRepository.findAllById(any())).thenReturn(List.of(atom(4L, "term")));
         assertThat(service.search("term", 1)).extracting(hit -> hit.atom().id()).containsExactly(4L);
@@ -81,7 +81,7 @@ class HybridSearchServiceTest {
     void search_fusesVectorAndTextRanksWithRrf() {
         when(embeddingClient.embed("q")).thenReturn(new float[]{1f, 0f});
         when(vectorStore.search(any(float[].class), eq(20)))
-                .thenReturn(List.of(new ScoredAtom(1L, 0.9), new ScoredAtom(2L, 0.8)));
+                .thenReturn(List.of(new ScoredAtom(1L, 0.9, 0L), new ScoredAtom(2L, 0.8, 0L)));
         when(atomRepository.fullTextSearchIds("q", 20))
                 .thenReturn(List.of(new Object[]{2L, 5.0}, new Object[]{3L, 4.0}));
         when(atomRepository.findAllById(any()))
@@ -104,7 +104,7 @@ class HybridSearchServiceTest {
     void search_clampsLimitToMax() {
         when(embeddingClient.embed("q")).thenReturn(new float[]{1f, 0f});
         when(vectorStore.search(any(float[].class), eq(50)))
-                .thenReturn(List.of(new ScoredAtom(1L, 0.9)));
+                .thenReturn(List.of(new ScoredAtom(1L, 0.9, 0L)));
         when(atomRepository.fullTextSearchIds("q", 50)).thenReturn(List.of());
         when(atomRepository.findAllById(any())).thenReturn(List.of(atom(1L, "one")));
 
@@ -121,5 +121,21 @@ class HybridSearchServiceTest {
         atom.setUpdatedAt(Instant.parse("2026-01-01T00:00:00Z"));
         atom.setVersion(0L);
         return atom;
+    }
+
+    @Test
+    void staleAndUnmarkedPointsCannotBoostOrDisplaceLexicalHits() {
+        var edited = atom(1L, "former contents");
+        edited.setContentText("changed");
+        when(embeddingClient.embed("term")).thenReturn(new float[]{1, 0});
+        when(vectorStore.search(any(), eq(3))).thenReturn(List.of(
+                new ScoredAtom(1L, 0.99, 0L), new ScoredAtom(2L, 0.98, null)));
+        when(atomRepository.fullTextSearchIds("term", 3))
+                .thenReturn(List.of(new Object[]{3L, 5.0}, new Object[]{1L, 1.0}));
+        when(atomRepository.findAllById(any())).thenReturn(List.of(edited, atom(2L, "old"), atom(3L, "term")));
+        var result = service.searchWithStatus("term", 3);
+        assertThat(result.textOnly()).isTrue();
+        assertThat(result.hits()).extracting(hit -> hit.atom().id()).containsExactly(3L, 1L);
+        assertThat(result.hits().getLast().score()).isEqualTo(1.0 / 62);
     }
 }

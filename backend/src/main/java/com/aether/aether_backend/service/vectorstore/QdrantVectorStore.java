@@ -43,14 +43,16 @@ public class QdrantVectorStore implements VectorStore {
     }
 
     @Override
-    public synchronized void upsert(long atomId, float[] vector) {
+    public synchronized void upsert(long atomId, long textRevision, float[] vector) {
+        if (textRevision < 0) throw new IllegalArgumentException("Negative text revision");
         VectorStore.requireSignal(vector);
         ensureCollection(vector.length);
         try {
             JsonNode response = restClient.put()
                     .uri("/collections/{collection}/points?wait=true", collection)
                     .contentType(MediaType.APPLICATION_JSON)
-                    .body(Map.of("points", List.of(Map.of("id", atomId, "vector", toList(vector)))))
+                    .body(Map.of("points", List.of(Map.of("id", atomId, "vector", toList(vector),
+                            "payload", Map.of("text_revision", textRevision)))))
                     .retrieve()
                     .body(JsonNode.class);
             requireCompleted(response);
@@ -121,7 +123,8 @@ public class QdrantVectorStore implements VectorStore {
         JsonNode response = restClient.post()
                 .uri("/collections/{collection}/points/search", collection)
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(Map.of("vector", toList(queryVector), "limit", topK))
+                .body(Map.of("vector", toList(queryVector), "limit", topK,
+                        "with_payload", List.of("text_revision")))
                 .retrieve()
                 .body(JsonNode.class);
         JsonNode result = response == null ? null : response.get("result");
@@ -136,7 +139,12 @@ public class QdrantVectorStore implements VectorStore {
                     !score.isNumber() || !Double.isFinite(score.asDouble())) {
                 throw new IllegalStateException("Invalid Qdrant search hit");
             }
-            hits.add(new ScoredAtom(id.asLong(), score.asDouble()));
+            JsonNode stamp = hit.path("payload").path("text_revision");
+            if (!stamp.isMissingNode() && (!stamp.isIntegralNumber() || !stamp.canConvertToLong()
+                    || stamp.longValue() < 0)) {
+                throw new IllegalStateException("Invalid Qdrant text revision");
+            }
+            hits.add(new ScoredAtom(id.asLong(), score.asDouble(), stamp.isMissingNode() ? null : stamp.longValue()));
         }
         return hits;
     }

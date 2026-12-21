@@ -31,7 +31,8 @@ public interface VectorStore {
         }
     }
 
-    void upsert(long atomId, float[] vector);
+    /** Publish a point and the corresponding text revision in one provider write. */
+    void upsert(long atomId, long textRevision, float[] vector);
 
     void remove(long atomId);
 

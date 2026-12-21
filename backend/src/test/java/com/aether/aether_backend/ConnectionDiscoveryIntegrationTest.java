@@ -3,13 +3,15 @@ package com.aether.aether_backend;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.List;
+import java.util.ArrayList;
 
-import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.TestPropertySource;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
-import org.springframework.transaction.annotation.Transactional;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -30,7 +32,8 @@ import com.aether.aether_backend.service.vectorstore.VectorStore;
  */
 @SpringBootTest
 @Testcontainers
-@Transactional
+@TestPropertySource(properties = { "aether.discovery.worker.enabled=false",
+        "aether.embedding.provider=fingerprint", "aether.vectorstore.provider=memory" })
 class ConnectionDiscoveryIntegrationTest {
 
     @Container
@@ -61,9 +64,9 @@ class ConnectionDiscoveryIntegrationTest {
 
     @Test
     void deletedEndpointIsExcludedBeforePaginationAndCount() {
-        var left = atomRepository.save(new KnowledgeAtom.Builder("left", ContentType.TEXT).build());
-        var gone = atomRepository.save(new KnowledgeAtom.Builder("gone", ContentType.TEXT).build());
-        var right = atomRepository.save(new KnowledgeAtom.Builder("right", ContentType.TEXT).build());
+        var left = saveFixture(new KnowledgeAtom.Builder("left", ContentType.TEXT).build());
+        var gone = saveFixture(new KnowledgeAtom.Builder("gone", ContentType.TEXT).build());
+        var right = saveFixture(new KnowledgeAtom.Builder("right", ContentType.TEXT).build());
         connections.createManual(left.getId(), gone.getId());
         connections.createManual(gone.getId(), right.getId());
         var live = connections.createManual(left.getId(), right.getId());
@@ -78,18 +81,32 @@ class ConnectionDiscoveryIntegrationTest {
         assertThat(connections.list(1, 1, null, null).content()).isEmpty();
     }
 
-    @BeforeEach
-    void clearVectorStore() {
-        // The in-memory store is a singleton and survives the per-test DB rollback,
-        // so reset it to keep each test's similarity search deterministic.
-        vectorStore.clear();
+    @Autowired private JdbcTemplate jdbc;
+    private final List<Long> fixtures = new ArrayList<>();
+
+    private KnowledgeAtom saveFixture(KnowledgeAtom atom) {
+        KnowledgeAtom saved = atomRepository.save(atom);
+        fixtures.add(saved.getId());
+        return saved;
+    }
+
+    // The maintenance API operates on committed data. Restrict cleanup to
+    // records created by this test in its isolated database.
+    @AfterEach
+    void cleanFixtures() {
+        for (long id : fixtures) {
+            jdbc.update("DELETE FROM discovery_work WHERE atom_id=?", id);
+            jdbc.update("DELETE FROM t_knowledge_connection WHERE source_atom_id=? OR target_atom_id=?", id, id);
+            jdbc.update("DELETE FROM t_knowledge_atom WHERE id=?", id);
+            vectorStore.remove(id);
+        }
     }
 
     @Test
     void similarAtoms_producePersistedConnection() {
-        KnowledgeAtom first = atomRepository.save(new KnowledgeAtom.Builder(
+        KnowledgeAtom first = saveFixture(new KnowledgeAtom.Builder(
                 "Spring Boot 微服务实践笔记 第一版 完整记录", ContentType.TEXT).build());
-        KnowledgeAtom second = atomRepository.save(new KnowledgeAtom.Builder(
+        KnowledgeAtom second = saveFixture(new KnowledgeAtom.Builder(
                 "Spring Boot 微服务实践笔记 第二版 扩展记录", ContentType.TEXT).build());
 
         discoveryService.processAtom(first.getId());
@@ -106,9 +123,9 @@ class ConnectionDiscoveryIntegrationTest {
 
     @Test
     void unrelatedAtoms_produceNoConnection() {
-        KnowledgeAtom a = atomRepository.save(new KnowledgeAtom.Builder(
+        KnowledgeAtom a = saveFixture(new KnowledgeAtom.Builder(
                 "线性代数的本质 第一讲", ContentType.TEXT).build());
-        KnowledgeAtom b = atomRepository.save(new KnowledgeAtom.Builder(
+        KnowledgeAtom b = saveFixture(new KnowledgeAtom.Builder(
                 "深度神经网络训练完全指南", ContentType.TEXT).build());
 
         discoveryService.processAtom(a.getId());
@@ -119,9 +136,9 @@ class ConnectionDiscoveryIntegrationTest {
 
     @Test
     void update_reembedsAndDiscoversNewConnection() {
-        KnowledgeAtom a = atomRepository.save(new KnowledgeAtom.Builder(
+        KnowledgeAtom a = saveFixture(new KnowledgeAtom.Builder(
                 "Spring Boot 微服务实践笔记 第一版 完整记录", ContentType.TEXT).build());
-        KnowledgeAtom b = atomRepository.save(new KnowledgeAtom.Builder(
+        KnowledgeAtom b = saveFixture(new KnowledgeAtom.Builder(
                 "量子计算与拓扑绝缘体物理", ContentType.TEXT).build());
 
         // Unrelated content -> no connection yet.
@@ -144,22 +161,21 @@ class ConnectionDiscoveryIntegrationTest {
 
     @Test
     void delete_removesVectorSoNoConnectionToDeletedAtom() {
-        KnowledgeAtom a = atomRepository.save(new KnowledgeAtom.Builder(
+        KnowledgeAtom a = saveFixture(new KnowledgeAtom.Builder(
                 "Spring Boot 微服务实践笔记 第一版 完整记录", ContentType.TEXT).build());
-        KnowledgeAtom b = atomRepository.save(new KnowledgeAtom.Builder(
+        KnowledgeAtom b = saveFixture(new KnowledgeAtom.Builder(
                 "Spring Boot 微服务实践笔记 第二版 扩展记录", ContentType.TEXT).build());
 
         discoveryService.processAtom(a.getId());
         discoveryService.processAtom(b.getId());
         assertThat(connectionRepository.findAll()).hasSize(1); // a <-> b
 
-        // Soft-delete a and remove its vector (the effect of the AtomDeletedEvent listener,
-        // which is @Async and therefore non-deterministic to await here).
+        // Simulate completion of the queued vector removal with the worker paused.
         atomService.delete(a.getId());
         vectorStore.remove(a.getId());
 
         // A new, similar atom must connect to b but NOT to the deleted a.
-        KnowledgeAtom c = atomRepository.save(new KnowledgeAtom.Builder(
+        KnowledgeAtom c = saveFixture(new KnowledgeAtom.Builder(
                 "Spring Boot 微服务实践笔记 第三版 全新记录", ContentType.TEXT).build());
         discoveryService.processAtom(c.getId());
 

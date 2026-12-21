@@ -39,7 +39,12 @@ public class EmbeddingIndexInitializer {
             return;
         }
         if (existing > 0) {
-            log.info("Vector store already contains {} item(s); skip boot index.", existing);
+            // Only the V11 migration supplies a cursor. A normal restart with
+            // an existing index performs no scan and never clears it.
+            while (queue.enqueueRevisionPage()) {
+                // Each completed page commits independently.
+            }
+            log.info("Vector store contains {} item(s); legacy scan checked.", existing);
             return;
         }
         long through = queue.bootstrapUpperBound();
@@ -49,6 +54,7 @@ public class EmbeddingIndexInitializer {
             if (next <= cursor || next > through) throw new IllegalStateException("Invalid bootstrap cursor");
             cursor = next;
         }
+        queue.coveredRevisionScan(through);
         log.info("Empty vector store: queued missing historical work through atom {}.", through);
     }
 }

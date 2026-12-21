@@ -86,7 +86,7 @@ class HybridSearchIntegrationTest {
                 "向量索引设计", ContentType.TEXT).build());
         for (String text : List.of("合成样本天气预报", "合成样本蓝色海水")) {
             KnowledgeAtom other = atomRepository.saveAndFlush(new KnowledgeAtom.Builder(text, ContentType.TEXT).build());
-            vectorStore.upsert(other.getId(), embeddingClient.embed(text));
+            vectorStore.upsert(other.getId(), 0L, embeddingClient.embed(text));
         }
         List<Long> literal = atomRepository.fullTextSearchIds("索引", 10).stream()
                 .map(row -> ((Number) row[0]).longValue()).toList();
@@ -106,8 +106,8 @@ class HybridSearchIntegrationTest {
         atomRepository.saveAndFlush(new KnowledgeAtom.Builder(
                 "线性代数的矩阵乘法", ContentType.TEXT).build());
 
-        vectorStore.upsert(redis.getId(), embeddingClient.embed(redis.getContentText()));
-        vectorStore.upsert(queue.getId(), embeddingClient.embed(queue.getContentText()));
+        vectorStore.upsert(redis.getId(), 0L, embeddingClient.embed(redis.getContentText()));
+        vectorStore.upsert(queue.getId(), 0L, embeddingClient.embed(queue.getContentText()));
 
         List<SearchHitResponse> results = hybridSearchService.search("高并发异步队列设计", 10);
 

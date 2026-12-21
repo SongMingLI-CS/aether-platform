@@ -16,12 +16,12 @@ import com.aether.aether_backend.domain.KnowledgeAtom;
  */
 public interface KnowledgeAtomRepository extends JpaRepository<KnowledgeAtom, Long> {
 
-    record LockedEndpoint(Long id, Long version, String text) {}
+    record LockedEndpoint(Long id, Long version, String text, Long textRevision) {}
 
     // Current scalar values, even if an outer transaction already loaded a
     // different version into its persistence context. Match worker lock order.
     @Query(value = """
-            SELECT id, version, LEFT(content_text, 81) FROM t_knowledge_atom FORCE INDEX (PRIMARY)
+            SELECT id, version, LEFT(content_text, 81), text_revision FROM t_knowledge_atom FORCE INDEX (PRIMARY)
             WHERE id IN (:ids) AND is_deleted = 0 ORDER BY id FOR UPDATE
             """, nativeQuery = true)
     List<LockedEndpoint> lockVisibleEndpoints(@Param("ids") List<Long> ids);
