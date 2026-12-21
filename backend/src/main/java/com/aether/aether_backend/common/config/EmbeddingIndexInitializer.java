@@ -1,7 +1,11 @@
 package com.aether.aether_backend.common.config;
 
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.annotation.Order;
@@ -22,22 +26,52 @@ public class EmbeddingIndexInitializer {
 
     private final DiscoveryWorkQueue queue;
     private final VectorStore vectorStore;
+    private final LongSupplier nanoTime;
+    private int failures;
+    private long retryAt;
 
+    @Autowired
     public EmbeddingIndexInitializer(DiscoveryWorkQueue queue, VectorStore vectorStore) {
+        this(queue, vectorStore, System::nanoTime);
+    }
+
+    EmbeddingIndexInitializer(DiscoveryWorkQueue queue, VectorStore vectorStore, LongSupplier nanoTime) {
+        this.nanoTime = nanoTime;
         this.queue = queue;
         this.vectorStore = vectorStore;
     }
 
     @Order(0)
     @EventListener(ApplicationReadyEvent.class)
-    public void indexExistingAtoms() {
+    public synchronized void indexExistingAtoms() {
         final int existing;
         try {
             existing = vectorStore.size();
         } catch (IllegalStateException | org.springframework.web.client.RestClientException unavailable) {
-            log.warn("Vector metadata unavailable or incompatible. Boot indexing skipped, text search is available.");
+            int seconds = Math.min(300, 5 << Math.min(6, failures));
+            failures = Math.min(7, failures + 1);
+            retryAt = nanoTime.getAsLong() + TimeUnit.SECONDS.toNanos(seconds);
+            log.warn("Vector metadata unavailable or incompatible. Text search remains available. "
+                    + "Discovery is paused for at least {} seconds.", seconds);
             return;
         }
+        planIndex(existing);
+        failures = 0;
+    }
+
+    /**
+     * A worker must not fill an unknown empty store with only recent points.
+     * Wait for a confirmed inventory before claiming work or consuming attempts.
+     * Healthy ticks do not query the provider. A disabled scheduler does not retry.
+     */
+    synchronized boolean readyForWork() {
+        if (failures == 0) return true;
+        if (nanoTime.getAsLong() - retryAt < 0) return false;
+        indexExistingAtoms();
+        return failures == 0;
+    }
+
+    private void planIndex(int existing) {
         if (existing > 0) {
             // Only the V11 migration supplies a cursor. A normal restart with
             // an existing index performs no scan and never clears it.

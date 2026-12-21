@@ -2,15 +2,20 @@ package com.aether.aether_backend.common.config;
 
 import static org.mockito.Mockito.*;
 
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+
 import org.junit.jupiter.api.Test;
 
 import com.aether.aether_backend.service.DiscoveryWorkQueue;
+import com.aether.aether_backend.service.DiscoveryWorker;
 import com.aether.aether_backend.service.vectorstore.VectorStore;
 
 class EmbeddingIndexInitializerTest {
     private final DiscoveryWorkQueue queue = mock(DiscoveryWorkQueue.class);
     private final VectorStore store = mock(VectorStore.class);
-    private final EmbeddingIndexInitializer initializer = new EmbeddingIndexInitializer(queue, store);
+    private final AtomicLong now = new AtomicLong();
+    private final EmbeddingIndexInitializer initializer = new EmbeddingIndexInitializer(queue, store, now::get);
 
     @Test
     void followsCommittedPageCursorsUpToOneFixedUpperBound() {
@@ -43,5 +48,74 @@ class EmbeddingIndexInitializerTest {
         initializer.indexExistingAtoms();
         verify(store).size();
         verifyNoMoreInteractions(store, queue);
+    }
+
+    @Test
+    void scheduledWorkResumesTheUpgradeWhenMetadataReturnsWithoutRestarting() {
+        when(store.size()).thenThrow(new IllegalStateException("transient")).thenReturn(3);
+        when(queue.enqueueRevisionPage()).thenReturn(true, false);
+        DiscoveryWorker worker = mock(DiscoveryWorker.class);
+        var schedule = new DiscoverySchedule(worker, initializer, 8);
+        initializer.indexExistingAtoms();
+        schedule.tick();
+        schedule.ready();
+        schedule.tick();
+        now.set(TimeUnit.SECONDS.toNanos(5) - 1);
+        schedule.tick();
+        verifyNoInteractions(queue, worker);
+        now.incrementAndGet();
+        schedule.tick();
+        schedule.tick();
+        var order = inOrder(queue, worker);
+        order.verify(queue, times(2)).enqueueRevisionPage();
+        order.verify(worker, times(2)).runOne();
+        verify(store, times(2)).size();
+        verifyNoMoreInteractions(store, queue, worker);
+    }
+
+    @Test
+    void unavailableMetadataBacksOffWithoutConsumingLeasesThenWarmsAnEmptyStore() {
+        when(store.size()).thenThrow(new org.springframework.web.client.RestClientException("offline"))
+                .thenThrow(new IllegalStateException("incompatible"))
+                .thenReturn(0);
+        when(queue.bootstrapUpperBound()).thenReturn(12L);
+        when(queue.enqueueBootstrapPage(0L, 12L)).thenReturn(12L);
+        DiscoveryWorker worker = mock(DiscoveryWorker.class);
+        when(worker.runOne()).thenReturn(true);
+        var schedule = new DiscoverySchedule(worker, initializer, 2);
+        initializer.indexExistingAtoms();
+        schedule.ready();
+        now.set(TimeUnit.SECONDS.toNanos(5));
+        schedule.tick();
+        now.set(TimeUnit.SECONDS.toNanos(15) - 1);
+        schedule.tick();
+        verify(store, times(2)).size();
+        verifyNoInteractions(queue, worker);
+        now.incrementAndGet();
+        schedule.tick();
+        var order = inOrder(queue, worker);
+        order.verify(queue).bootstrapUpperBound();
+        order.verify(queue).enqueueBootstrapPage(0L, 12L);
+        order.verify(queue).coveredRevisionScan(12L);
+        order.verify(worker, times(2)).runOne();
+        verify(store, times(3)).size();
+        verifyNoMoreInteractions(store, queue, worker);
+    }
+
+    @Test
+    void repeatedMetadataErrorsCapAtFiveMinutesAndUseMonotonicTimeAcrossWraparound() {
+        when(store.size()).thenThrow(new IllegalStateException("unavailable"));
+        now.set(Long.MAX_VALUE - 100);
+        initializer.indexExistingAtoms();
+        int probes = 1;
+        for (int seconds : new int[]{5, 10, 20, 40, 80, 160, 300, 300, 300}) {
+            now.addAndGet(TimeUnit.SECONDS.toNanos(seconds) - 1);
+            org.junit.jupiter.api.Assertions.assertFalse(initializer.readyForWork());
+            verify(store, times(probes)).size();
+            now.incrementAndGet();
+            org.junit.jupiter.api.Assertions.assertFalse(initializer.readyForWork());
+            verify(store, times(++probes)).size();
+        }
+        verifyNoInteractions(queue);
     }
 }

@@ -1065,4 +1065,43 @@ class DiscoveryWorkIntegrationTest {
             jdbc.update("DELETE FROM vector_refresh_cursor WHERE singleton=1");
         }
     }
+
+    @Test
+    void typeOnlyEditDuringLegacyRefreshDoesNotPromoteHistoricalDiscovery() {
+        String text = "the historical note has an identical fingerprint";
+        long first = historical(text);
+        long second = historical(text);
+        jdbc.update("INSERT INTO vector_refresh_cursor VALUES(1,0,?)", second);
+        try {
+            assertThat(queue.enqueueRevisionPage()).isFalse();
+            atoms.update(second, new AtomUpdateRequest(null, ContentType.MARKDOWN), 0L);
+            for (int i = 0; i < 5 && worker.runOne(); i++) { /* drain bounded work */ }
+            assertThat(count(first) + count(second)).isZero();
+            assertThat(index.size()).isEqualTo(2);
+            assertThat(pairs.findByAtomPair(first, second)).isEmpty();
+        } finally {
+            jdbc.update("DELETE FROM vector_refresh_cursor WHERE singleton=1");
+        }
+    }
+
+    @Test
+    void aDisplacedLateIndexOnlyWriteRepairsWithoutCreatingSuggestions() {
+        String text = "metadata changes should never introduce historical links";
+        long first = historical(text);
+        long second = historical(text);
+        initializer.indexExistingAtoms();
+        assertThat(worker.runOne()).isTrue();
+        var stale = queue.claim().orElseThrow();
+        assertThat(stale.atomId()).isEqualTo(second);
+        assertThat(stale.indexOnly()).isTrue();
+        expire(second);
+        assertThat(worker.runOne()).isTrue();
+        assertThat(count(second)).isZero();
+        atoms.update(second, new AtomUpdateRequest(null, ContentType.MARKDOWN), 0L);
+        index.upsert(second, 0L, embedding.embed(text));
+        assertThat(queue.finish(stale, true, () -> { throw new AssertionError("superseded"); })).isFalse();
+        assertThat(worker.runOne()).isTrue();
+        assertThat(worker.runOne()).isFalse();
+        assertThat(pairs.findByAtomPair(first, second)).isEmpty();
+    }
 }

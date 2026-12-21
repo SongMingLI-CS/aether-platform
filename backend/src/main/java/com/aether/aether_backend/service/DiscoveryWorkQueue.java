@@ -231,10 +231,13 @@ public class DiscoveryWorkQueue {
                 FROM discovery_work WHERE atom_id=? FOR UPDATE
                 """, (r, n) -> new Ownership(job.token().equals(r.getString(1)), r.getBoolean(2),
                 r.getBoolean(3), r.getBoolean(4)), job.atomId());
-        boolean sameBootstrap = job.indexOnly() && !actual.removal() && job.version() == actual.version();
+        // A type-only edit advances @Version without replacing the lease. Only
+        // a content event installs a new regular job. If that job already
+        // completed, repairing a late historical write must not rediscover it.
+        boolean repairIndexOnly = job.indexOnly() && !actual.removal();
         if (rows.isEmpty()) {
             // A late vector write may have followed a successful newer worker.
-            if (touchedVector) record(job.atomId(), actual, sameBootstrap);
+            if (touchedVector) record(job.atomId(), actual, repairIndexOnly);
             return false;
         }
         Ownership owner = rows.getFirst();
@@ -246,7 +249,7 @@ public class DiscoveryWorkQueue {
             return false;
         }
         if (owner.recheck() || actual.version() != job.version() || actual.removal() != job.removal()) {
-            record(job.atomId(), actual, sameBootstrap);
+            record(job.atomId(), actual, repairIndexOnly);
             return false;
         }
         return owner.active() && !owner.quarantined();

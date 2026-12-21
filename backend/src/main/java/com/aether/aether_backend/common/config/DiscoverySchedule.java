@@ -18,12 +18,15 @@ import com.aether.aether_backend.service.DiscoveryWorker;
 @ConditionalOnProperty(name = "aether.discovery.worker.enabled", havingValue = "true", matchIfMissing = true)
 public class DiscoverySchedule {
     private final DiscoveryWorker worker;
+    private final EmbeddingIndexInitializer initializer;
     private final int batch;
     private volatile boolean ready;
 
-    public DiscoverySchedule(DiscoveryWorker worker, @Value("${aether.discovery.worker.batch-size:8}") int batch) {
+    public DiscoverySchedule(DiscoveryWorker worker, EmbeddingIndexInitializer initializer,
+            @Value("${aether.discovery.worker.batch-size:8}") int batch) {
         if (batch < 1 || batch > 100) throw new IllegalArgumentException("Invalid discovery batch size");
         this.worker = worker;
+        this.initializer = initializer;
         this.batch = batch;
     }
 
@@ -33,7 +36,7 @@ public class DiscoverySchedule {
 
     @Scheduled(fixedDelayString = "${aether.discovery.worker.poll-ms:2000}")
     public void tick() {
-        if (!ready) return;
+        if (!ready || Thread.currentThread().isInterrupted() || !initializer.readyForWork()) return;
         for (int i = 0; i < batch; i++) {
             if (Thread.currentThread().isInterrupted() || !worker.runOne()) return;
         }
