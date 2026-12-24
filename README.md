@@ -6,6 +6,10 @@
 
 > 当前进度：**V0.2 · 阶段 4（交付质量）已交付** —— 知识原子 CRUD + 主动连接发现 + Web 界面 + Docker Compose 一键起 / CI / Actuator 健康检查。并在其上补齐增强项：**连接状态流转 API**、**Ollama BGE + Qdrant 真实 provider**、**Electron 桌面弹窗**。规划详见 [`docs/improvement_plan_v0.2.md`](docs/improvement_plan_v0.2.md)。
 
+### 在 Windows 体验完整流程
+
+在已装 Java 21+ 和 MySQL Server 8.0 的 Windows x64 电脑上，可以[组装本机体验包](scripts/windows-trial/README.md)。运行 `Aether.exe` 会在独立目录创建样例库，自动启动本地后端和桌面端，关闭时一并退出。默认使用本机指纹和内存索引。另见[真实语义检索验收](docs/semantic-acceptance.md)、[桌面安装与回退](docs/windows-acceptance.md)及[恢复后切换资料库](docs/restore.md)。
+
 ## ✨ 功能路线（对齐需求蓝图）
 
 | Epic | 内容 | 状态 |

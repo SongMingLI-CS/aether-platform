@@ -18,6 +18,8 @@ const DEV_SERVER_URL = process.env.VITE_DEV_SERVER_URL ? localOrigin(process.env
 const DOCUMENT_URL = DEV_SERVER_URL || pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href
 const invokeBackend = createBackend(BACKEND_URL)
 const IS_MAC = process.platform === 'darwin'
+// Only an explicitly managed Windows session ties its backend lifetime to this window.
+const EXIT_ON_CLOSE = process.platform === 'win32' && process.env.AETHER_EXIT_ON_CLOSE === '1'
 
 let mainWindow = null
 let tray = null
@@ -158,7 +160,7 @@ function createWindow() {
 
   // Windows/Linux: closing hides to the tray so background notifications keep working.
   mainWindow.on('close', (e) => {
-    if (!isQuitting && !IS_MAC) {
+    if (!isQuitting && !IS_MAC && !EXIT_ON_CLOSE) {
       e.preventDefault()
       mainWindow.hide()
     }
@@ -271,7 +273,7 @@ handleLocal('settings:set', (_e, data) => writeSettings(data))
 app.whenReady().then(() => {
   buildMenu()
   createWindow()
-  createTray()
+  if (!EXIT_ON_CLOSE) createTray()
   subscribeToConnections()
 
   app.on('activate', () => {
@@ -285,5 +287,5 @@ app.on('before-quit', () => {
 })
 
 app.on('window-all-closed', () => {
-  // Keep running in the tray / dock; quit explicitly via menu or tray.
+  if (EXIT_ON_CLOSE) app.quit()
 })
