@@ -1,9 +1,12 @@
+import type { ConnectionOrigin } from './types'
+
 export type Language = 'zh' | 'en'
 
 const zh = {
   'app.subtitle': '本地优先 · 知识原子 · 主动连接发现',
   'app.status.checking': '检测中…',
   'app.status.online': '后端在线：{status}',
+  'app.status.connected': '后端在线',
   'app.status.offline': '后端不可达',
   'app.theme.toLight': '切换到日间模式',
   'app.theme.toDark': '切换到夜间模式',
@@ -133,6 +136,8 @@ const zh = {
   'connections.unverified': '未确认连接结果，请先刷新连接列表再决定是否重试。',
   'common.cancel': '取消',
   'connections.origin.manual': '手动',
+  'connections.reason.manual': '手动建立连接',
+  'connections.reason.auto': '内容语义相近，疑似相关',
   'connections.createFailed': '连接失败',
 
   'graph.stats': '{nodes} 个节点 · {links} 条连接',
@@ -149,7 +154,7 @@ const zh = {
   'graph.drawer.connection.title': '连接 #{id}',
   'graph.drawer.source': '来源',
   'graph.drawer.target': '目标',
-  'graph.drawer.reason': '发现理由',
+  'graph.drawer.reason': '发现理由：{reason}',
   'graph.locate': '定位',
   'graph.search.placeholder': '搜索定位节点…',
   'graph.search.connect': '搜索选择连接的笔记…',
@@ -177,6 +182,7 @@ const en: Record<keyof typeof zh, string> = {
   'app.subtitle': 'Local-first · Knowledge atoms · Proactive discovery',
   'app.status.checking': 'Checking…',
   'app.status.online': 'Backend online: {status}',
+  'app.status.connected': 'Backend online',
   'app.status.offline': 'Backend unreachable',
   'app.theme.toLight': 'Switch to light mode',
   'app.theme.toDark': 'Switch to dark mode',
@@ -306,6 +312,8 @@ const en: Record<keyof typeof zh, string> = {
   'connections.unverified': 'Connection not verified. Refresh connections before trying again.',
   'common.cancel': 'Cancel',
   'connections.origin.manual': 'Manual',
+  'connections.reason.manual': 'Linked manually',
+  'connections.reason.auto': 'Suggested based on similar content',
   'connections.createFailed': 'Failed to connect',
 
   'graph.stats': '{nodes} nodes · {links} links',
@@ -322,7 +330,7 @@ const en: Record<keyof typeof zh, string> = {
   'graph.drawer.connection.title': 'Connection #{id}',
   'graph.drawer.source': 'Source',
   'graph.drawer.target': 'Target',
-  'graph.drawer.reason': 'Reason',
+  'graph.drawer.reason': 'Reason: {reason}',
   'graph.locate': 'Locate',
   'graph.search.placeholder': 'Search & locate a node…',
   'graph.search.connect': 'Find a note to connect…',
@@ -347,6 +355,11 @@ const en: Record<keyof typeof zh, string> = {
 }
 
 export type TranslationKey = keyof typeof zh
+
+// Use the origin even when the stored, sanitized summary predates a language change.
+export function connectionReasonKey(origin: ConnectionOrigin | undefined): TranslationKey {
+  return origin === 'MANUAL' ? 'connections.reason.manual' : 'connections.reason.auto'
+}
 
 export const translations: Record<Language, Record<TranslationKey, string>> = { zh, en }
 

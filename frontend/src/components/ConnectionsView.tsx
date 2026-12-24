@@ -2,7 +2,7 @@ import CatalogueRefresh from './CatalogueRefresh'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { listConnections, updateConnectionStatus } from '../api'
 import type { ConnectionResponse, ConnectionStatus } from '../types'
-import type { TranslationKey } from '../i18n'
+import { connectionReasonKey, type TranslationKey } from '../i18n'
 import {
   AlertIcon,
   CheckIcon,
@@ -146,7 +146,7 @@ export default function ConnectionsView({ readOnly }: { readOnly: boolean }) {
                 )}
               </div>
               <div className="meta">
-                <span className="meta-item">{c.reason}</span>
+                <span className="meta-item">{t(connectionReasonKey(c.origin))}</span>
                 <span className="meta-item">{new Date(c.createdAt).toLocaleString()}</span>
               </div>
               {c.status === 'PENDING' && (

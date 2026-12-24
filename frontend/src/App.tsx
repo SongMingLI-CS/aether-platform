@@ -195,7 +195,7 @@ export default function App() {
   return (
     <>
       <header className="topbar">
-        <div className={isMac ? 'topbar-inner mac' : 'topbar-inner'}>
+        <div className={isDesktop ? (isMac ? 'topbar-inner mac' : 'topbar-inner') : 'topbar-inner browser'}>
           <div className="brand">
             <div className="logo">
               <SparklesIcon size={20} />
@@ -207,19 +207,24 @@ export default function App() {
           </div>
 
           <div className="header-actions">
-            <div className="status" aria-live="polite">
-              <span
-                className={
-                  state === 'online'
-                    ? 'dot ok'
-                    : state === 'loading'
-                      ? 'dot pending'
-                      : 'dot bad'
-                }
-              />
-              <span>{statusText}</span>
+            <div className="header-signals">
+              <div className="status" aria-live="polite">
+                <span
+                  className={
+                    state === 'online'
+                      ? 'dot ok'
+                      : state === 'loading'
+                        ? 'dot pending'
+                        : 'dot bad'
+                  }
+                />
+                {state === 'online' ? <>
+                  <span className="status-full">{statusText}</span>
+                  <span className="status-compact" title={statusText}>{t('app.status.connected')}</span>
+                </> : <span>{statusText}</span>}
+              </div>
+              <SyncStatus notice={notice} />
             </div>
-            <SyncStatus notice={notice} />
             <button
               className="icon-btn"
               onClick={toggleTheme}

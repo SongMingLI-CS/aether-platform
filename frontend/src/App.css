@@ -1239,15 +1239,94 @@ kbd {
 .recovered-draft textarea { display: block; width: 100%; min-height: 86px; margin: 8px 0; resize: vertical; }
 .composer textarea[aria-invalid="true"] { border-color: var(--danger); }
 
-/* Small browser windows and touch screens. */
+/* A mobile status update should never push the settings button to a new row.
+   Keep the Electron drag area and native window buttons in their desktop layout. */
+.header-signals { display: contents; }
+.status-compact { display: none; }
+@media (max-width: 900px) {
+  .topbar-inner.browser {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 44px 44px;
+    gap: 6px 8px;
+    padding: 8px 12px;
+  }
+  .browser .header-actions { display: contents; }
+  .browser .header-signals:not(:empty) {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .browser .header-signals .status {
+    min-width: 0;
+    gap: 6px;
+    font-size: 13px;
+    padding: 7px 10px;
+    overflow-wrap: anywhere;
+  }
+  .browser .header-signals .dot { flex-shrink: 0; }
+  .browser .sync-toggle { min-height: 44px; justify-content: center; }
+  .browser .icon-btn, .settings-head .icon-btn, .graph-drawer .btn.square,
+  .graph-drawer .graph-conn-locate { width: 44px; height: 44px; flex-shrink: 0; }
+  .settings .seg { min-height: 44px; min-width: 0; padding: 6px 4px; overflow-wrap: anywhere; }
+  .settings .swatches { display: grid; grid-template-columns: repeat(auto-fit, minmax(44px, 1fr)); gap: 4px; }
+  .settings .swatch {
+    width: 44px;
+    height: 44px;
+    justify-self: center;
+    border-width: 5px;
+    background-clip: padding-box;
+    box-shadow: none;
+  }
+  .settings .swatch.active { outline: 2px solid var(--swatch); outline-offset: -3px; }
+  /* The track stays 24px tall within the larger touch target. */
+  .settings .switch { height: 44px; border-block: 10px solid transparent; background-clip: padding-box; }
+  .settings .shortcut-row { flex-wrap: wrap; gap: 4px 10px; }
+  .settings .shortcut-row kbd { margin-inline-start: auto; }
+  .app .tabs .tab, .conn-actions .btn, .pagination .btn, .composer .btn,
+  .toolbar .btn, .sync-dialog .btn { min-height: 44px; }
+  .toolbar input[type='text'], .composer textarea, .toolbar select, .composer select {
+    min-height: 44px;
+    font-size: 16px;
+  }
+  /* Badges occupy one row. Each endpoint has the full remaining card width. */
+  .conn { gap: 7px; }
+  .conn .sim { margin-inline-end: auto; }
+  .conn-path {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+    order: 1;
+    flex: 1 0 100%;
+    line-height: 1.45;
+  }
+  .conn-path .arrow { justify-self: start; transform: rotate(90deg); }
+  .conn-path strong, .meta-item { min-width: 0; overflow-wrap: anywhere; }
+}
+@media (max-width: 540px) {
+  .overlay:has(.settings) { padding: 12px; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .settings { padding: 14px; }
+  .settings-head, .settings-section { margin-bottom: 14px; }
+  .browser .brand { gap: 8px; }
+  .browser .brand .logo { width: 36px; height: 36px; border-radius: 10px; }
+  .browser h1 { font-size: clamp(17px, 5vw, 20px); }
+  .browser .subtitle { display: none; }
+  .browser .status-compact { display: inline; }
+  .browser .status-full { display: none; }
+  .pagination { flex-wrap: wrap; justify-content: space-between; text-align: center; }
+  .pagination .btn { padding-inline: 8px; gap: 4px; }
+  .pagination > span { flex: 1 1 72px; }
+}
+@media (max-height: 550px) {
+  .topbar:has(.browser) { position: static; }
+}
+
 @media (max-width: 480px) {
-  .topbar .topbar-inner:not(.mac) { padding: 10px 12px; gap: 8px; }
-  .topbar .header-actions { width: 100%; gap: 6px; }
-  .topbar .status { padding-inline: 8px; gap: 5px; font-size: 12px; }
-  .topbar .sync-toggle { min-height: 36px; }
   .app:not(.app--graph) { padding-top: 12px; }
   .app .tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0 0 12px; }
-  .app .tabs .tab { padding: 8px 4px; min-height: 40px; font-size: 13px; }
+  .app .tabs .tab { padding: 8px 4px; min-height: 44px; font-size: 13px; }
   .composer .form-actions { gap: 6px; }
   .composer .form-actions .composer-tip { margin-right: auto; }
   /* Keep the status in the document flow, between the composer and filters. */
@@ -1266,7 +1345,6 @@ kbd {
   .composer + .snackbar .snackbar-close { min-width: 44px; min-height: 44px; }
 }
 @media (max-width: 359px) {
-  .topbar .status { padding-inline: 6px; }
   .composer .form-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
   .composer .form-actions .composer-tip { grid-column: 1 / -1; }
   .composer .form-actions select { min-width: 0; }
@@ -1340,7 +1418,7 @@ kbd {
   .graph-no-links { max-width: calc(100% - 16px); white-space: normal; text-align: center; }
 }
 @media (max-width: 389px) {
-  .graph-actions .btn:not(.square) svg { display: none; }
+  .graph-actions .btn:not(.square) svg, .settings .seg svg { display: none; }
   .graph-toolbar .count, .graph-legend { font-size: 11px; }
   .graph-toolbar .legend-line { width: 12px; }
 }

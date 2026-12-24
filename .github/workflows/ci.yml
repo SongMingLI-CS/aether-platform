@@ -58,3 +58,8 @@ jobs:
         run: |
           node --experimental-strip-types --test tests/desktop.test.cjs tests/graph.test.mjs
           node tests/run-offline.cjs
+
+      - name: Check touch layouts with the built app and synthetic responses
+        run: |
+          npm ci --prefix scripts/desktop --ignore-scripts --no-audit --no-fund
+          CHROME_BIN="$(command -v google-chrome)" node scripts/desktop/check-web.cjs

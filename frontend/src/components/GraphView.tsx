@@ -7,7 +7,7 @@ import type { ForceGraphMethods, LinkObject, NodeObject } from 'react-force-grap
 import { loadGraph, updateConnectionStatus } from '../api'
 import { isConnectionUpdate } from '../sync'
 import type { AtomResponse, ConnectionResponse, ConnectionStatus } from '../types'
-import type { TranslationKey } from '../i18n'
+import { connectionReasonKey, type TranslationKey } from '../i18n'
 import { AlertIcon, CheckIcon, CrosshairIcon, LinkIcon, NetworkIcon, RefreshIcon, SearchIcon, XIcon } from './Icons'
 import { useSettings } from '../settings'
 import { EmptyState } from './EmptyState'
@@ -900,13 +900,11 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
                   </div>
                 </div>
 
-                {drawer.connection.reason && (
-                  <div className="graph-drawer-times">
-                    <span className="meta-item">
-                      {t('graph.drawer.reason')}：{drawer.connection.reason}
-                    </span>
-                  </div>
-                )}
+                <div className="graph-drawer-times">
+                  <span className="meta-item">
+                    {t('graph.drawer.reason', { reason: t(connectionReasonKey(drawer.connection.origin)) })}
+                  </span>
+                </div>
 
                 <div className="graph-drawer-times">
                   <span className="meta-item">{new Date(drawer.connection.createdAt).toLocaleString()}</span>
