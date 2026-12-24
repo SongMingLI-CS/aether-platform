@@ -50,5 +50,5 @@ jobs:
       - name: Check desktop transport and offline recovery
         working-directory: frontend
         run: |
-          node --test tests/desktop.test.cjs
+          node --experimental-strip-types --test tests/desktop.test.cjs tests/graph.test.mjs
           node tests/run-offline.cjs

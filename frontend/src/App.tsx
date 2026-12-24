@@ -4,7 +4,6 @@ import './App.css'
 import AtomsView from './components/AtomsView'
 import { useAtomComposer } from './components/useAtomComposer'
 import ConnectionsView from './components/ConnectionsView'
-import GraphView from './components/GraphView'
 import SettingsPanel from './components/SettingsPanel'
 import ShortcutsPanel from './components/ShortcutsPanel'
 import CommandPalette from './components/CommandPalette'
@@ -19,6 +18,27 @@ import { pingBackend } from './api'
 
 type BackendState = 'loading' | 'online' | 'offline'
 type Tab = 'atoms' | 'connections' | 'graph'
+
+// Fetch the visualization dependency only when the graph opens. A missing
+// chunk during a network change must not unmount the note editor or its draft.
+function GraphPanel({ readOnly }: { readOnly: boolean }) {
+  const { t } = useSettings()
+  const [View, setView] = useState<typeof import('./components/GraphView').default | null>(null)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    if (failed) return
+    let active = true
+    void import('./components/GraphView').then(module => {
+      if (active) setView(() => module.default)
+    }).catch(() => { if (active) setFailed(true) })
+    return () => { active = false }
+  }, [failed])
+  if (View) return <View readOnly={readOnly} />
+  if (!failed) return <div className="card" role="status">{t('common.loading')}</div>
+  return <div className="card" role="alert">
+    {t('graph.loadError')} <button className="btn" onClick={() => setFailed(false)}>{t('atoms.retryConnections')}</button>
+  </div>
+}
 
 export default function App() {
   const [state, setState] = useState<BackendState>('loading')
@@ -260,7 +280,7 @@ export default function App() {
         {notice && <p className="error existing-id-notice" role="status">{notice}</p>}
         {tab === 'atoms'
           ? <AtomsView readOnly={readOnly} composer={composer} selectedId={selectedId} onBack={() => setSelectedId(undefined)} />
-          : tab === 'connections' ? <ConnectionsView readOnly={readOnly} /> : <GraphView readOnly={readOnly} />}
+          : tab === 'connections' ? <ConnectionsView readOnly={readOnly} /> : <GraphPanel readOnly={readOnly} />}
       </main>
 
       {settingsOpen && <SettingsPanel onClose={() => setSettingsOpen(false)} />}

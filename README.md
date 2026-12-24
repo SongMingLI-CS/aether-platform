@@ -125,6 +125,12 @@ FROM discovery_work GROUP BY work_kind, quarantined;
 
 `planned_at` 有值代表任务已入队。另需核对待办与隔离项，并抽查修改过、已删除和仍存活的笔记。修复不自动重置隔离任务。若要暂停工作线程，可设置 `AETHER_DISCOVERY_WORKER_ENABLED=false` 并重启，保留数据库和原集合。
 
+### 知识图谱与手动连接
+
+打开图谱时才会加载可视化组件。普通模式下搜索正文或输入 `#编号` 可定位笔记，方向键可选中结果，回车确认，Esc 收起列表。连接模式下可以点选或搜索两条笔记，也可以把节点拖到另一节点上。图谱和笔记列表均先展示双方内容，确认后才发出创建请求。没有收到回执时先刷新核对。离线只读时不可建边。
+
+前端目录运行 `node --experimental-strip-types --test tests/desktop.test.cjs tests/graph.test.mjs` 检查桌面接口、搜索和标签位置。运行 `node tests/run-offline.cjs` 需要 Chrome。Windows 构建在 `npm ci` 后运行 `npm run dist:win -- --publish never`，生成 x64 NSIS 安装包。安装包只含客户端，后端与数据库需单独启动。
+
 ### 🖥 Electron 桌面弹窗（Epic 3）
 
 后端以 SSE（`/api/v1/connections/stream`）实时推送新连接，Electron 主进程订阅后弹出系统原生通知（「新笔记 → 旧笔记 → 相似度」）：
@@ -136,7 +142,7 @@ npm run desktop:dev    # 开发：Vite + Electron 一起起（/api 自动代理�
 npm run desktop:dist   # 打包：先构建 dist/，再 electron-builder 产出安装包到 release/
 ```
 
-可用 `AETHER_BACKEND_URL`（默认 `http://localhost:8080`）指向后端地址。
+可用 `AETHER_BACKEND_URL`（默认 `http://127.0.0.1:8080`）指向本机回环地址上的后端。
 
 > 应用图标由 `frontend/scripts/generate-icon.mjs` 零依赖生成（`build/icon.png`，可运行 `node scripts/generate-icon.mjs` 重新生成）。
 > 默认产出**未签名**安装包（本地开发），正式分发请参见 [`docs/macos-signing.md`](docs/macos-signing.md)。

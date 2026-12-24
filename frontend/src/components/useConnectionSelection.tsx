@@ -45,6 +45,12 @@ export function useConnectionSelection(readOnly: boolean, onResult: (message: st
     else setSource(atom)
   }
 
+  function reviewPair(from: AtomResponse, to: AtomResponse) {
+    if (readOnly || sending.current || source || target || from.id <= 0 || to.id <= 0 || from.id === to.id) return
+    setSource(from)
+    setTarget(to)
+  }
+
   async function submit(from: number, to: number) {
     if (readOnly || sending.current || from <= 0 || to <= 0 || from === to) return
     sending.current = true
@@ -78,5 +84,5 @@ export function useConnectionSelection(readOnly: boolean, onResult: (message: st
       </dialog>}
     </div>
   )
-  return { sourceId: source?.id, busy, pick, reset, submit, prompt }
+  return { sourceId: source?.id, busy, pick, reset, reviewPair, prompt }
 }

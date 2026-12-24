@@ -48,11 +48,8 @@
       "category": "public.app-category.productivity",
       "icon": "build/icon.png",
       "target": [
-        "dmg",
-        "zip"
-      ],
-      "arch": [
-        "universal"
+        { "target": "dmg", "arch": ["universal"] },
+        { "target": "zip", "arch": ["universal"] }
       ]
     },
     "win": {
@@ -72,9 +69,6 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "installerIcon": "build/icon.png",
-      "uninstallerIcon": "build/icon.png",
-      "installerHeaderIcon": "build/icon.png",
       "include": "build/installer.nsh"
     },
     "linux": {

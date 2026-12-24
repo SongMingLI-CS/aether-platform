@@ -1,3 +1,4 @@
+import { labelPlacement, matchingNotes, shortLabel as truncate, tooltip } from '../graphLayout'
 import { useConnectionSelection } from './useConnectionSelection'
 import CatalogueRefresh from './CatalogueRefresh'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -17,6 +18,7 @@ const PAGE_SIZE = 100
 interface GraphNode {
   id: string
   label: string
+  compactLabel: string
   atom: AtomResponse
   degree: number
 }
@@ -76,11 +78,6 @@ function withAlpha(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`
 }
 
-function truncate(text: string, max: number): string {
-  const collapsed = text.replace(/\s+/g, ' ').trim()
-  return collapsed.length > max ? `${collapsed.slice(0, max)}…` : collapsed
-}
-
 export default function GraphView({ readOnly }: { readOnly: boolean }) {
   const { t, resolvedTheme, settings } = useSettings()
 
@@ -101,6 +98,8 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
     edge.sourceAtomId === drawer.atom.id || edge.targetAtomId === drawer.atom.id).slice(0, PAGE_SIZE) : [], [connections, drawer])
   const [searchQuery, setSearchQuery] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
+  const [resultIndex, setResultIndex] = useState(0)
+  const [touch] = useState(() => window.matchMedia?.('(any-pointer: coarse)').matches ?? false)
   const [connectMode, setConnectMode] = useState(false)
   const linking = useConnectionSelection(readOnly, showSnack)
   const resetLink = linking.reset
@@ -118,19 +117,30 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
   const zoomRef = useRef(1)
   const dragSourceRef = useRef<NodeDatum | null>(null)
   const dropTargetRef = useRef<NodeDatum | null>(null)
+  const pinnedNodes = useRef(new Map<NodeDatum, Pick<NodeDatum, 'fx' | 'fy'>>())
   const connectLineRef = useRef<SVGLineElement>(null)
   const snackTimer = useRef<number | null>(null)
+
+  function endDrag() {
+    for (const [node, fixed] of pinnedNodes.current) {
+      node.fx = fixed.fx
+      node.fy = fixed.fy
+    }
+    pinnedNodes.current.clear()
+    dragSourceRef.current = dropTargetRef.current = null
+    if (connectLineRef.current) connectLineRef.current.style.display = 'none'
+  }
 
   useEffect(() => {
     resetLink()
     lastClickRef.current = null
+    return endDrag
   }, [connectMode, statusFilter, reloadKey, resetLink])
 
   useEffect(() => {
     if (!readOnly) return
     setConnectMode(false)
-    dragSourceRef.current = dropTargetRef.current = null
-    if (connectLineRef.current) connectLineRef.current.style.display = 'none'
+    endDrag()
   }, [readOnly])
 
   const [size, setSize] = useState({ width: 0, height: 0 })
@@ -208,7 +218,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
     selectedIdRef.current = pendingLocateIdRef.current = hoveredIdRef.current = null
     hoveredLinkIdRef.current = null
     hoveredNeighborsRef.current.clear()
-    dragSourceRef.current = dropTargetRef.current = null
+    endDrag()
     void loadGraph(isCurrent)
       .then(data => {
         if (!isCurrent()) return
@@ -234,6 +244,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
       const node: GraphNode = {
         id: String(atom.id),
         label: truncate(atom.contentText, 24) || `#${atom.id}`,
+        compactLabel: truncate(atom.contentText, 12) || `#${atom.id}`,
         atom,
         degree: 0,
       }
@@ -263,11 +274,28 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
     return { nodes: visibleNodes, links, adjacency }
   }, [atoms, connections, statusFilter])
 
-  const searchResults = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase()
-    if (!q) return []
-    return atoms.filter((a) => a.contentText.toLowerCase().includes(q)).slice(0, 10)
-  }, [searchQuery, atoms])
+  const searchResults = useMemo(() =>
+    matchingNotes(atoms, searchQuery, connectMode, linking.sourceId),
+  [searchQuery, atoms, connectMode, linking.sourceId])
+  const showResults = searchOpen && !!searchQuery.trim()
+  const currentIndex = resultIndex < searchResults.length ? resultIndex : 0
+  const activeResult = searchResults[currentIndex]
+  const searchLabel = connectMode ? t('graph.search.connect') : t('graph.search.placeholder')
+
+  useEffect(() => {
+    if (showResults && activeResult) {
+      document.getElementById('graph-option-' + activeResult.id)?.scrollIntoView({ block: 'nearest' })
+    }
+  }, [showResults, activeResult])
+
+  function chooseResult(atom: AtomResponse) {
+    if (!connectMode) return locateAtom(atom)
+    if (readOnly || linking.busy) return
+    setSearchQuery('')
+    setSearchOpen(false)
+    setResultIndex(0)
+    linking.pick(atom)
+  }
 
   function openDrawer(atom: AtomResponse) {
     setDrawer({ kind: 'atom', atom })
@@ -363,7 +391,13 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
       ctx.textAlign = 'center'
       ctx.textBaseline = 'top'
       ctx.fillStyle = palette.text
-      ctx.fillText(node.label, x, y + r + 3 / globalScale)
+      // Keep edge labels legible without changing the coordinates used for picking.
+      const position = fgRef.current?.graph2ScreenCoords(x, y)
+      if (position && position.x >= 0 && position.x <= size.width && position.y >= 0 && position.y <= size.height) {
+        const label = size.width < 500 ? node.compactLabel : node.label
+        const { dx, dy, maxWidth } = labelPlacement(position, size, globalScale, nodeRadius(node), ctx.measureText(label).width)
+        ctx.fillText(label, x + dx, y + dy, maxWidth)
+      }
     }
 
     ctx.globalAlpha = 1
@@ -380,7 +414,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
   function paintNodePointer(node: NodeDatum, color: string, ctx: CanvasRenderingContext2D, globalScale: number) {
     const { x, y } = node
     if (x == null || y == null) return
-    const r = nodeRadius(node) / globalScale
+    const r = Math.max(nodeRadius(node), touch ? 22 : 8) / globalScale
     ctx.fillStyle = color
     ctx.beginPath()
     ctx.arc(x, y, r, 0, 2 * Math.PI)
@@ -487,24 +521,35 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
 
   function onNodeDrag(node: NodeDatum) {
     if (readOnly || !connectMode || linking.sourceId || linking.busy) return
-    dragSourceRef.current = node
+    // The force simulation heats up as soon as dragging starts. Hold the
+    // possible destinations still until drop, including their prior pin state.
+    if (!dragSourceRef.current) {
+      dragSourceRef.current = node
+      for (const other of graphData.nodes as NodeDatum[]) {
+        if (other.id === node.id || other.x == null || other.y == null) continue
+        pinnedNodes.current.set(other, { fx: other.fx, fy: other.fy })
+        other.fx = other.x
+        other.fy = other.y
+      }
+    }
+    if (dragSourceRef.current !== node) return
     const target = nearestNodeTo(node)
     dropTargetRef.current = target
     updateConnectLine(node, target)
   }
 
-  function onNodeDragEnd(node: NodeDatum) {
-    if (readOnly || !connectMode) return
-    const source = dragSourceRef.current ?? node
+  function onNodeDragEnd(node: NodeDatum, movement: { x: number; y: number }) {
+    if (dragSourceRef.current !== node) return
     const target = dropTargetRef.current
-    dragSourceRef.current = null
-    dropTargetRef.current = null
-    updateConnectLine(node, null)
-    if (!target) return
-    const sourceId = Number(source.id)
-    const targetId = Number(target.id)
-    if (!sourceId || !targetId || sourceId === targetId) return
-    void linking.submit(sourceId, targetId)
+    // A connection gesture should not leave both notes on top of one another.
+    if (node.x != null && node.y != null) {
+      node.x -= movement.x
+      node.y -= movement.y
+      node.vx = node.vy = 0
+    }
+    endDrag()
+    if (readOnly || !connectMode || !target) return
+    linking.reviewPair(node.atom, target.atom)
   }
 
   function onEngineStop() {
@@ -543,33 +588,61 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
           <option value="CONFIRMED">{t('connections.status.confirmed')}</option>
           <option value="IGNORED">{t('connections.status.ignored')}</option>
         </select>
-        <div className="graph-search">
+        <div className="graph-search" onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) setSearchOpen(false)
+        }}>
           <SearchIcon size={15} className="graph-search-icon" />
           <input
             type="text"
+            role="combobox"
+            autoComplete="off"
+            aria-autocomplete="list"
+            aria-expanded={showResults}
+            aria-controls={showResults ? 'graph-results' : undefined}
+            aria-activedescendant={showResults && activeResult ? 'graph-option-' + activeResult.id : undefined}
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            onFocus={() => setSearchOpen(true)}
-            onBlur={() => setSearchOpen(false)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && searchResults[0]) locateAtom(searchResults[0])
+            onChange={(e) => {
+              setSearchQuery(e.target.value)
+              setResultIndex(0)
+              setSearchOpen(true)
             }}
-            placeholder={t('graph.search.placeholder')}
-            aria-label={t('graph.search.placeholder')}
+            onFocus={() => setSearchOpen(true)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return
+              if (e.key === 'Escape' && showResults) {
+                e.preventDefault()
+                e.stopPropagation()
+                setSearchOpen(false)
+              } else if (e.key === 'Enter' && showResults && activeResult) {
+                e.preventDefault()
+                chooseResult(activeResult)
+              } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && searchResults.length) {
+                e.preventDefault()
+                const count = searchResults.length
+                const delta = e.key === 'ArrowDown' ? 1 : -1
+                setSearchOpen(true)
+                setResultIndex(showResults ? (currentIndex + count + delta) % count : delta > 0 ? 0 : count - 1)
+              }
+            }}
+            placeholder={searchLabel}
+            aria-label={searchLabel}
           />
-          {searchOpen && searchQuery.trim() && (
-            <div className="graph-search-results">
+          {showResults && (
+            <div className="graph-search-results" role="listbox" id="graph-results" aria-label={searchLabel}>
               {searchResults.length === 0 ? (
-                <div className="graph-search-empty">{t('graph.search.empty')}</div>
+                <div className="graph-search-empty" role="option" aria-disabled="true">{t('graph.search.empty')}</div>
               ) : (
-                searchResults.map((a) => (
+                searchResults.map((a, index) => (
                   <button
                     key={a.id}
+                    type="button"
+                    tabIndex={-1}
+                    role="option"
+                    id={'graph-option-' + a.id}
+                    aria-selected={index === currentIndex}
                     className="graph-search-item"
-                    onMouseDown={(e) => {
-                      e.preventDefault()
-                      locateAtom(a)
-                    }}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => chooseResult(a)}
                   >
                     <span className="graph-search-label">{truncate(a.contentText, 30)}</span>
                     <span className="mono">#{a.id}</span>
@@ -636,7 +709,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
               height={size.height}
               backgroundColor="rgba(0, 0, 0, 0)"
               nodeId="id"
-              nodeLabel={(n: NodeDatum) => n.atom.contentText}
+              nodeLabel={(n: NodeDatum) => tooltip(n.atom.contentText)}
               nodeVal={(n: NodeDatum) => Math.min(n.degree, 12) + 1}
               nodeCanvasObject={paintNode}
               nodePointerAreaPaint={paintNodePointer}
@@ -646,7 +719,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
               linkDirectionalArrowLength={(l: LinkDatum) => (l.connection.origin === 'MANUAL' ? 4 : 3)}
               linkDirectionalArrowRelPos={1}
               linkLabel={(l: LinkDatum) =>
-                `${l.connection.sourceText} → ${l.connection.targetText}（${(l.connection.similarity * 100).toFixed(1)}%）`
+                tooltip(`${l.connection.sourceText} → ${l.connection.targetText}（${(l.connection.similarity * 100).toFixed(1)}%）`)
               }
               onNodeClick={onNodeClick}
               onNodeHover={onNodeHover}

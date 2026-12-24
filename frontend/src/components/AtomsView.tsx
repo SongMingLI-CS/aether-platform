@@ -326,7 +326,8 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
     const sourceId = dragId
     setDragId(null)
     setDropTargetId(null)
-    if (sourceId && atoms.some(atom => atom.id === sourceId)) void linking.submit(sourceId, target.id)
+    const source = atoms.find(atom => atom.id === sourceId)
+    if (source) linking.reviewPair(source, target)
   }
 
   return (

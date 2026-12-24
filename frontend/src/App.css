@@ -924,28 +924,40 @@ kbd {
   margin-left: auto;
 }
 
+/* The graph shares the visible viewport with the actual header and controls.
+   Use a minimum height for short landscape windows so the page can still scroll. */
+#root:has(> .app--graph) {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
+.app--graph {
+  width: 100%;
+  max-width: none;
+  padding: 12px 24px 16px;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+}
+.app--graph .tabs { margin: 0 0 12px; align-self: flex-start; }
+.graph-view { flex: 1; gap: 10px; min-width: 0; }
+.graph-toolbar { position: relative; z-index: 3; padding: 12px; }
 .graph-canvas-card {
   position: relative;
   padding: 0;
   overflow: hidden;
-  min-height: 360px;
+  min-height: 240px;
+  flex: 1 0 240px;
 }
-
 .graph-canvas {
-  position: relative;
-  width: 100%;
-  height: min(66vh, 720px);
+  position: absolute;
+  inset: 0;
 }
-
-.app--graph {
-  max-width: none;
-  padding-left: 24px;
-  padding-right: 24px;
-}
-
-.app--graph .graph-canvas {
-  height: min(76vh, 880px);
-}
+.graph-canvas .float-tooltip { overflow-wrap: anywhere; max-height: 45%; overflow: hidden; }
+.graph-search-item[aria-selected='true'] { background: var(--accent-soft); }
+.graph-actions [aria-pressed='true'] { color: var(--accent); background: var(--accent-soft); }
+.graph-view .connection-pick { padding-block: 5px; }
 
 .graph-loading {
   padding: var(--pad-card);
@@ -1303,7 +1315,45 @@ kbd {
   .atom-actions .btn.square { margin-left: auto; min-width: 44px; }
   .empty-text > .btn, .conn-list .error .btn { min-height: 44px; }
   .connection-pick .btn, .graph-actions .btn, .connection-dialog .btn { min-height: 44px; }
-  .graph-toolbar .graph-search { min-width: 0; max-width: 100%; }
+  .app--graph { padding: 10px 12px 12px; }
+  .app--graph .tabs { align-self: stretch; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .app--graph .tab { padding-inline: 4px; }
+  .graph-view { gap: 8px; }
+  .graph-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+    gap: 7px 8px;
+    padding: 9px;
+  }
+  .graph-toolbar .graph-search { min-width: 0; width: 100%; }
+  .graph-toolbar .graph-search input[type='text'], .graph-filter { min-height: 44px; font-size: 16px; }
+  .graph-filter { min-width: 0; padding-inline: 6px; }
+  .graph-search-results { width: min(350px, calc(100vw - 44px)); right: 0; left: auto; max-height: min(280px, 44dvh); }
+  .graph-search-item { min-height: 44px; }
+  .graph-legend { justify-self: end; gap: 9px; }
+  .legend-item { gap: 4px; }
+  .legend-line { width: 15px; }
+  .graph-toolbar .count { font-size: 12px; }
+  .graph-actions {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) 44px;
+    grid-column: 1 / -1;
+    margin: 0;
+    gap: 2px;
+  }
+  .graph-actions .btn { gap: 4px; padding: 4px 2px; font-size: 13px; line-height: 1.25; }
+  .graph-actions .square { width: 44px; height: 44px; }
+  .graph-view .connection-pick { gap: 4px; padding-inline: 8px; }
+  .graph-view .connection-pick > span { flex: 1; min-width: 0; }
+  .graph-no-links { max-width: calc(100% - 16px); white-space: normal; text-align: center; }
+}
+@media (max-width: 389px) {
+  .graph-actions .btn:not(.square) svg { display: none; }
+  .graph-toolbar .count, .graph-legend { font-size: 11px; }
+  .graph-toolbar .legend-line { width: 12px; }
+}
+@media (max-height: 550px) {
+  .topbar:has(+ .app--graph) { position: static; }
 }
 .connection-dialog .connection-preview { max-height: 35dvh; white-space: pre-wrap; overflow: auto; }
 .pending-deletion .form-actions, .connection-dialog .form-actions { flex-wrap: wrap; gap: 8px; }
