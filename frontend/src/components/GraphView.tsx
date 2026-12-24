@@ -1,4 +1,4 @@
-import { labelPlacement, matchingNotes, shortLabel as truncate, tooltip } from '../graphLayout'
+import { graphTitle, labelPlacement, matchingNotes, shortLabel as truncate, tooltip } from '../graphLayout'
 import { useConnectionSelection } from './useConnectionSelection'
 import CatalogueRefresh from './CatalogueRefresh'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -41,6 +41,7 @@ interface Palette {
   accent: string
   text: string
   textFaint: string
+  surface: string
 }
 
 const STATUS_LABEL_KEY: Record<ConnectionResponse['status'], TranslationKey> = {
@@ -65,6 +66,7 @@ function readPalette(): Palette {
   return {
     accent: readCssVar('--accent', '#6366f1'),
     text: readCssVar('--text', '#1b2430'),
+    surface: readCssVar('--bg-elevated', '#fff'),
     textFaint: readCssVar('--text-faint', '#8a94a3'),
   }
 }
@@ -243,8 +245,8 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
     const nodes: GraphNode[] = atoms.map((atom) => {
       const node: GraphNode = {
         id: String(atom.id),
-        label: truncate(atom.contentText, 24) || `#${atom.id}`,
-        compactLabel: truncate(atom.contentText, 12) || `#${atom.id}`,
+        label: graphTitle(atom.contentText, 18) || `#${atom.id}`,
+        compactLabel: graphTitle(atom.contentText, 10) || `#${atom.id}`,
         atom,
         degree: 0,
       }
@@ -386,7 +388,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
 
     // Hide labels when zoomed out to reduce clutter (always show the hovered node's).
     if (zoomRef.current >= 0.55 || node.id === hoveredId) {
-      const fontSize = 11 / globalScale
+      const fontSize = 12 / globalScale
       ctx.font = `500 ${fontSize}px system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif`
       ctx.textAlign = 'center'
       ctx.textBaseline = 'top'
@@ -396,7 +398,14 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
       if (position && position.x >= 0 && position.x <= size.width && position.y >= 0 && position.y <= size.height) {
         const label = size.width < 500 ? node.compactLabel : node.label
         const { dx, dy, maxWidth } = labelPlacement(position, size, globalScale, nodeRadius(node), ctx.measureText(label).width)
+        // Knock out only the pixels around the glyphs so a link crossing a title stays legible.
+        ctx.save()
+        ctx.strokeStyle = palette.surface
+        ctx.lineWidth = 3 / globalScale
+        ctx.lineJoin = 'round'
+        ctx.strokeText(label, x + dx, y + dy, maxWidth)
         ctx.fillText(label, x + dx, y + dy, maxWidth)
+        ctx.restore()
       }
     }
 

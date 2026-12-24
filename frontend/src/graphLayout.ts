@@ -5,6 +5,12 @@ export function shortLabel(text: string, max: number): string {
   return points.length > max ? points.slice(0, max).join('') + '…' : collapsed
 }
 
+// A note's first nonempty line is the title. The tooltip keeps the entire body.
+export function graphTitle(text: string, max: number): string {
+  const line = text.trimStart().split(/[\r\n]/, 1)[0]
+  return shortLabel(line.replace(/^#{1,6}\s+/, ''), max)
+}
+
 // The graph library treats tooltip strings as HTML. Render note content as text.
 export function tooltip(text: string) {
   return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')

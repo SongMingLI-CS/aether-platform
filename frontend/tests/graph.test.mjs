@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { labelPlacement, matchingNotes, shortLabel, tooltip } from '../src/graphLayout.ts'
+import { graphTitle, labelPlacement, matchingNotes, shortLabel, tooltip } from '../src/graphLayout.ts'
 
 test('two endpoints can be distinguished by note number even after ten text matches', () => {
   const notes = Array.from({ length: 15 }, (_, i) => ({ id: i + 1, contentText: 'Matrix #15' }))
@@ -35,4 +35,12 @@ test('labels remain inside the viewport at the zoom limits and near each edge', 
       }
     }
   }
+})
+
+test('graph titles use a short first line without running into the next paragraph', () => {
+  assert.equal(graphTitle('  声音地图 · 桥下\r\n沿河向东，回声变轻。', 18), '声音地图 · 桥下')
+  assert.equal(graphTitle('\n   ## 观察计划\n正文', 10), '观察计划')
+  assert.equal(graphTitle('甲🐾乙丙', 3), '甲🐾乙…')
+  assert.equal(graphTitle('#15 号笔记\n第一段', 12), '#15 号笔记')
+  assert.equal(graphTitle(' \n  ', 10), '')
 })
