@@ -1,0 +1,126 @@
+// Exercise the packaged Electron program itself. No access to a personal library.
+const { _electron: electron } = require('playwright-core')
+const { createServer } = require('node:http')
+const { once } = require('node:events')
+const { resolve, join } = require('node:path')
+const { readFile, writeFile, mkdtemp, mkdir } = require('node:fs/promises')
+const { tmpdir } = require('node:os')
+const strict = require('node:assert/strict')
+
+async function outbox(page) {
+  return page.evaluate(async () => {
+    const db = await new Promise((done, fail) => {
+      const open = indexedDB.open('aether-local')
+      open.onsuccess = () => done(open.result)
+      open.onerror = () => fail(open.error)
+    })
+    try {
+      return await new Promise((done, fail) => {
+        const request = db.transaction('outbox').objectStore('outbox').getAll()
+        request.onsuccess = () => done(request.result)
+        request.onerror = () => fail(request.error)
+      })
+    } finally { db.close() }
+  })
+}
+
+async function verify(file, phase, root, hosted, origin) {
+  const local = { ...process.env, AETHER_BACKEND_URL: origin }
+  for (const key of ['VITE_DEV_SERVER_URL', 'ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS']) delete local[key]
+  const args = ['--disable-background-networking', '--disable-component-update', '--disable-sync', '--no-first-run',
+    '--window-position=-2500,-2000', '--lang=zh-CN']
+  if (!hosted) {
+    const home = join(root, 'home')
+    await mkdir(home, {recursive:true})
+    Object.assign(local, { APPDATA: home, LOCALAPPDATA: home, USERPROFILE: home, HOME: home, TEMP: root, TMP: root })
+    args.push('--user-data-dir=' + join(home, 'profile'))
+  }
+  const app = await electron.launch({executablePath: file, args, env: local, timeout: 60000})
+  try {
+    const page = await app.firstWindow({timeout: 40000})
+    const errors = []
+    page.on('pageerror', e => errors.push(e.message))
+    const box = page.locator('form.composer textarea').first()
+    await box.waitFor({timeout:30000})
+    strict(page.url().startsWith('file:'))
+    const version = await app.evaluate(({app}) => app.getVersion())
+    const profile = await app.evaluate(({app}) => app.getPath('userData'))
+    if (hosted) strict.equal(version, phase === 'upgrade' ? '0.1.0' : '0.0.9')
+    strict.equal(await page.evaluate(() => window.aether?.platform), 'win32')
+    const saved = join(root, 'witness.json')
+    async function checkNote(text) {
+      // With no confirmed library a note stays in the sync dialog. Display it
+      // through the real controls and compare the complete, selectable text.
+      await page.locator('button.sync-toggle').click()
+      const panel = page.locator('dialog[open]')
+      await panel.waitFor()
+      const copy = panel.locator('textarea[readonly]').filter({hasText:text}).first()
+      await copy.waitFor({timeout:15000})
+      strict.equal(await copy.inputValue(), text)
+      await page.keyboard.press('Escape')
+      await panel.waitFor({state:'hidden'})
+    }
+    await page.waitForFunction(() => indexedDB.databases().then(xs=>xs.some(db=>db.name==='aether-local' && db.version===2)))
+    const initial = await outbox(page)
+    if (phase === 'install') {
+      strict.equal(initial.length, 0)
+      await page.locator('header button[aria-label*="模式"], header button[aria-label*="theme" i], header button[aria-label*="mode" i]').first().click()
+      await page.waitForFunction(() => ['light','dark'].includes(JSON.parse(localStorage.getItem('aether.settings.v1'))?.themeMode))
+    } else {
+      const prev = JSON.parse(await readFile(saved, 'utf8'))
+      strict.equal(profile, prev.profile)
+      strict.deepEqual(initial, prev.rows)
+      strict.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('aether.settings.v1'))?.themeMode), prev.theme)
+      for (const row of initial) await checkNote(row.payload.contentText)
+    }
+    if (phase !== 'rollback') {
+      const text = '待同步的合成笔记 · ' + phase
+      await box.fill(text)
+      await page.locator('form.composer button[type=submit]').click()
+      await page.waitForFunction(() => document.querySelector('form.composer textarea')?.value === '')
+      await checkNote(text)
+      const rows = await outbox(page)
+      strict.equal(rows.length, initial.length + 1)
+      strict.deepEqual(rows.slice(0,-1), initial)
+      const added = rows.at(-1)
+      strict.equal(added.kind, 'CREATE_ATOM')
+      strict.equal(added.payload.contentText, text)
+      strict.equal(added.state, 'unbound')
+      strict.equal(added.library, null)
+      strict.match(added.operationId, /^[\da-f-]{36}$/i)
+      strict.equal(new Set(rows.map(r => r.operationId)).size, rows.length)
+      const theme = await page.evaluate(() => JSON.parse(localStorage.getItem('aether.settings.v1')).themeMode)
+      await writeFile(saved, JSON.stringify({profile, rows, theme}))
+    } else strict.equal(initial.length, 2)
+    strict.deepEqual(errors, [])
+    console.log('ACCEPT desktop', phase, 'version', version, 'pending', (await outbox(page)).length, 'settings and operation identifiers verified')
+  } finally { await app.close() }
+}
+
+async function main() {
+  const [, , path, mode] = process.argv
+  const file = resolve(path)
+  const hosted = mode !== 'portable'
+  if (hosted) {
+    strict.equal(process.env.GITHUB_ACTIONS, 'true')
+    strict.equal(process.env.AETHER_RUNNER_ORIGIN, 'github-hosted')
+    strict(['install','upgrade','rollback'].includes(mode))
+  }
+  const root = hosted ? process.env.RUNNER_TEMP : await mkdtemp(join(tmpdir(), 'aether-offline-'))
+  const writes = []
+  const server = createServer((req,res) => {
+    if (req.method !== 'GET') writes.push(req.method)
+    res.writeHead(503, {'Content-Type':'application/json'}).end('{}')
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server,'listening')
+  try {
+    const origin = 'http://127.0.0.1:' + server.address().port
+    for (const phase of hosted ? [mode] : ['install','upgrade','rollback']) await verify(file, phase, root, hosted, origin)
+    strict.deepEqual(writes, [])
+  } finally {
+    server.close()
+    server.closeAllConnections()
+  }
+}
+main().catch(e => { console.error(e); process.exitCode = 1 })
