@@ -1,0 +1,64 @@
+name: Semantic acceptance
+on:
+  push:
+    branches: [codex/reliability-cross-device]
+    paths:
+      - .github/workflows/semantic.yml
+      - scripts/verify_semantic.py
+      - docker-compose.yml
+      - backend/src/main/java/**/service/embedding/**
+      - backend/src/main/java/**/service/vectorstore/**
+      - backend/src/main/java/**/service/HybridSearchService.java
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  semantic:
+    name: Local Ollama, Qdrant and MySQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      BACKEND_PORT: '18080'
+      AETHER_EMBEDDING_PROVIDER: ollama
+      AETHER_VECTORSTORE_PROVIDER: qdrant
+      AETHER_VECTORSTORE_QDRANT_COLLECTION: aether_acceptance
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the scoring code
+        run: |
+          python3 scripts/verify_semantic.py controls
+          echo "AETHER_RUNNER_ORIGIN=${{ runner.environment }}" >> "$GITHUB_ENV"
+      - name: Start disposable dependencies and download the public model
+        run: |
+          test "$AETHER_RUNNER_ORIGIN" = github-hosted
+          export DB_PASSWORD="$(openssl rand -hex 28)"
+          echo "::add-mask::$DB_PASSWORD"
+          echo "DB_PASSWORD=$DB_PASSWORD" >> "$GITHUB_ENV"
+          docker compose --profile ai up -d --wait --wait-timeout 180 mysql qdrant ollama
+          for n in {1..40}; do
+            if docker compose --profile ai exec -T ollama ollama list >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          docker compose --profile ai exec -T ollama ollama pull bge-m3 > "$RUNNER_TEMP/ollama-pull.log" 2>&1 || {
+            tail -c 500 "$RUNNER_TEMP/ollama-pull.log"
+            exit 1
+          }
+          docker compose --profile ai exec -T ollama ollama list
+      - name: Build the backend and verify the complete retrieval path
+        run: |
+          docker compose --profile ai up --build -d --wait --wait-timeout 200 backend
+          python3 scripts/verify_semantic.py fresh
+      - name: Check lexical fallback and restart
+        run: |
+          docker compose --profile ai stop ollama
+          python3 scripts/verify_semantic.py outage
+          docker compose --profile ai start ollama
+          curl --retry 15 --retry-connrefused --retry-delay 2 -fsS http://127.0.0.1:11434/api/version
+          python3 scripts/verify_semantic.py recovered
+      - name: Inspect service state
+        if: always()
+        run: docker compose --profile ai ps --all
