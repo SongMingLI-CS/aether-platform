@@ -1,5 +1,6 @@
 """Disposable BGE-M3 / Qdrant acceptance. Only the runner's synthetic library is writable."""
 import argparse
+import http.client
 import json
 import math
 import os
@@ -36,10 +37,10 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def request(url, body=None, method=None):
+def request(url, body=None, method=None, *, timeout=90):
     encoded = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=encoded, method=method, headers={"Content-Type": "application/json"})
-    with HTTP.open(req, timeout=90) as res:
+    with HTTP.open(req, timeout=timeout) as res:
         return json.loads(res.read()), res.headers
 
 
@@ -92,12 +93,32 @@ def wait_for(predicate, label):
     raise RuntimeError("Timed out waiting for " + label)
 
 
+def wait_for_ollama(*, attempts=45, delay=2):
+    # Docker can accept TCP connections before the restarted server can serve HTTP.
+    for attempt in range(attempts):
+        try:
+            tags, _ = request(OLLAMA + "tags", timeout=5)
+            if any(m["name"].split(":")[0] == "bge-m3" for m in tags["models"]):
+                print("READY bge-m3 listed after restart, attempt", attempt + 1)
+                return
+        except urllib.error.HTTPError as exc:
+            if not 500 <= exc.code < 600:
+                raise
+        except (OSError, http.client.HTTPException):
+            pass
+        if attempt + 1 < attempts:
+            time.sleep(delay)
+    raise RuntimeError("Ollama did not list bge-m3 after restart")
+
+
 def run(phase):
     # Never send fixture writes to an ordinary local installation.
     require(os.environ.get("AETHER_RUNNER_ORIGIN") == "github-hosted" and
             os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_RUN_ID"),
             "Requires the dedicated hosted runner")
     marker = "probefallback" + os.environ["GITHUB_RUN_ID"]
+    if phase == "recovered":
+        wait_for_ollama()
     if phase != "fresh":
         mode, ids = search(marker)
         expected = "text" if phase == "outage" else "hybrid"

@@ -57,7 +57,6 @@ jobs:
           docker compose --profile ai stop ollama
           python3 scripts/verify_semantic.py outage
           docker compose --profile ai start ollama
-          curl --retry 15 --retry-connrefused --retry-delay 2 -fsS http://127.0.0.1:11434/api/version
           python3 scripts/verify_semantic.py recovered
       - name: Inspect service state
         if: always()
