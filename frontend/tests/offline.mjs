@@ -232,6 +232,157 @@ async function tornGraph({ api, net, win }, change) {
 }
 
 const cases = {
+  async offlineDesktopStartsAndSyncs({ api, sync, db, win, net }) {
+    Object.defineProperty(win.navigator, 'onLine', { configurable: true, value: false })
+    const scope = { libraryId, epoch: '1' }
+    const rows = []
+    const keys = []
+    let reachable = true
+    win.aether = { invokeBackend: async cmd => {
+      if (!reachable) return { offline: true }
+      const ok = data => ({ status: 200, body: { code: 0, data } })
+      switch (cmd.action) {
+        case 'capabilities': return ok({ ...scope, protocolVersion: 1, features: ['atom-create-v1', 'atom-version-v1'] })
+        case 'atoms': return ok(page(rows))
+        case 'connections': return ok(page([]))
+        case 'createAtom':
+          keys.push(cmd.operationId)
+          rows.push({ ...note(rows.length + 1), ...cmd.draft })
+          return ok(rows.at(-1))
+        default: throw new Error(cmd.action)
+      }
+    } }
+    await sync.pull()
+    const mirror = await db.getMirror()
+    check(mirror.lastSyncAt && mirror.library?.libraryId === libraryId, 'desktop skipped local handshake without internet')
+    const first = await api.createAtom(sample)
+    await sync.flush()
+    check(await db.resolveAtomId(first.id) === 1 && keys.length === 1, 'desktop paused local queue while IPC available')
+    reachable = false
+    const next = await api.createAtom({ ...sample, contentText: 'second on device' })
+    await sync.flush()
+    const [pending] = await db.listMutations()
+    check(pending?.state === 'ready' && keys.length === 1, 'local backend outage lost draft')
+    check((await api.searchAtoms('second'))[0]?.atom.id === next.id, 'unavailable IPC did not read local mirror')
+    reachable = true
+    await sync.pull()
+    check(await db.resolveAtomId(next.id) === 2 && keys.length === 2 && keys[1] === pending.operationId &&
+      !(await db.listMutations()).length && !net.posts.length, 'local backend recovery duplicated or lost the draft')
+  },
+  async offlineViewsDoNotRequest({ api, sync, win, net, db }) {
+    scopedRows(net)
+    await sync.pull()
+    const requests = []
+    const send = win.fetch
+    win.fetch = (...args) => { requests.push(String(args[0])); return send(...args) }
+    Object.defineProperty(win.navigator, 'onLine', { configurable: true, value: false })
+    const q = { page: 0, size: 10 }
+    const list = await api.listAtoms(q)
+    const detail = await api.selectedAtom(7)
+    const edges = await api.listConnections({ ...q, status: 'PENDING' })
+    const near = await api.listAtomConnections(8, q)
+    const graph = await api.loadGraph(() => true)
+    check(!requests.length, 'sent offline request ' + requests[0])
+    check(list.content.length === 2 && detail.id === 7 && edges.content[0].id === 5 && near.content[0].id === 5 &&
+      graph.atoms.length === 2 && graph.connections.length === 1, 'offline views lost scoped rows')
+    const blocked = await Promise.allSettled([api.deleteAtom(7, 0), api.connectAtoms(7, 8), api.updateConnectionStatus(5, 'IGNORED')])
+    check(blocked.every(x => x.status === 'rejected') && !requests.length && !(await db.listDeletions()).length,
+      'offline view sent a mutation')
+  },
+  async offlineKeywordRecovery({ api, sync, net, win, db }) {
+    scopedRows(net)
+    await sync.pull()
+    Object.defineProperty(win.navigator, 'onLine', { configurable: true, value: false })
+    const draft = await api.createAtom({ ...sample, contentText: 'River walk 河岸' })
+    await sync.flush()
+    const [intent] = await db.listMutations()
+    const modes = []
+    const original = await api.searchAtoms('  SynTHETIC 今天  ', 1, (...args) => modes.push(args))
+    const hits = await api.searchAtoms('river WALK', 8)
+    check(original.length === 1 && original[0].atom.id === 8 && !('score' in original[0]) &&
+      modes.length === 1 && modes[0][0] && modes[0][1], 'offline keyword limit, ordering or mode')
+    check(hits.length === 1 && hits[0].atom.id === draft.id && draft.id < 0 &&
+      (await api.selectedAtom(draft.id)).contentText === draft.contentText, 'could not open local result')
+    check(!(await api.searchAtoms('unknown')).length && !net.searches && !net.posts.length, 'queried remote while offline')
+    Object.defineProperty(win.navigator, 'onLine', { configurable: true, value: true })
+    await sync.pull()
+    await sync.pull()
+    const resolved = await api.selectedAtom(draft.id)
+    check(resolved.id === 102 && resolved.contentText === draft.contentText && net.posts.length === 1 &&
+      net.posts[0].key === intent.operationId && !(await db.listMutations()).length, 'selection or intent lost on reconnect')
+    await api.deleteAtom(resolved.id, resolved.version)
+    const [gone] = await Promise.allSettled([api.selectedAtom(draft.id)])
+    check(gone.status === 'rejected', 'deleted local selection resurrected')
+  },
+  async offlineKeywordScope({ api, sync, net, win, db }) {
+    const loose = await db.queueAtom({ ...sample, contentText: 'unbound' })
+    scopedRows(net)
+    await sync.pull()
+    await db.invalidateAtom(7, { libraryId, epoch: '1' })
+    net.online = false // OS still reports online
+    const hits = await api.searchAtoms('synthetic')
+    const [hidden] = await Promise.allSettled([api.selectedAtom(loose.id)])
+    check(hits.length === 1 && hits[0].atom.id === 8 && !(await api.searchAtoms('unbound')).length &&
+      hidden.status === 'rejected', 'deleted or unbound result exposed')
+    const wrong = { libraryId, epoch: '2' }
+    const [edges] = await Promise.allSettled([db.getAllConnections(wrong)])
+    check(edges.status === 'rejected', 'stale connection scope accepted')
+    await db.observeLibrary(wrong)
+    Object.defineProperty(win.navigator, 'onLine', { configurable: true, value: false })
+    const rejected = await Promise.allSettled([api.searchAtoms('synthetic'), api.selectedAtom(8),
+      api.listConnections({ page: 0, size: 10 }), api.loadGraph(() => true)])
+    check(rejected.every(x => x.status === 'rejected'), 'offline selection crossed a restore epoch')
+  },
+  async offlineKeywordNeedsCompleteMirror({ api, db, win }) {
+    await db.observeLibrary({ libraryId, epoch: '1' })
+    Object.defineProperty(win.navigator, 'onLine', { configurable: true, value: false })
+    const attempts = await Promise.allSettled([api.searchAtoms('synthetic'), api.listConnections({ page: 0, size: 10 })])
+    check(attempts.every(x => x.status === 'rejected'), 'missing mirror reported as an empty catalogue')
+  },
+  async offlineMidReadChange({ api, net, sync, db, win }) {
+    scopedRows(net)
+    await sync.pull()
+    for (const read of [() => api.listConnections({ page: 0, size: 10 }), () => api.searchAtoms('synthetic'),
+      () => api.selectedAtom(8)]) {
+      await db.observeLibrary({ libraryId, epoch: '1' })
+      let called = false
+      win.fetch = async () => {
+        called = true
+        await db.observeLibrary({ libraryId, epoch: '2' })
+        throw new win.TypeError('network gone')
+      }
+      const [attempt] = await Promise.allSettled([read()])
+      check(called && attempt.status === 'rejected', 'read accepted a mirror invalidated in flight')
+    }
+  },
+  async searchErrorsAreNotOffline({ api, net, win, sync }) {
+    scopedRows(net)
+    await sync.pull()
+    for (const status of [401, 404, 409, 429, 503]) {
+      win.fetch = async () => response(null, status, status * 100)
+      let fallback = false
+      const [attempt] = await Promise.allSettled([api.searchAtoms('synthetic', 8, () => { fallback = true })])
+      check(!fallback && attempt.status === 'rejected' && attempt.reason.status === status, 'masked search error ' + status)
+    }
+    win.fetch = async () => Response.json({ invalid: true })
+    const [attempt] = await Promise.allSettled([api.searchAtoms('synthetic')])
+    check(attempt.status === 'rejected', 'invalid search response became an offline result')
+  },
+  async offlineDesktopStillReadsLoopback({ api, win, net, sync }) {
+    scopedRows(net)
+    await sync.pull()
+    const actions = []
+    Object.defineProperty(win.navigator, 'onLine', { configurable: true, value: false })
+    win.aether = { invokeBackend: async command => {
+      actions.push(command.action)
+      return { status: 200, body: { code: 0, data: command.action === 'atom'
+        ? { ...note(7), contentText: 'local backend' } : [{ atom: note(7), score: 0.5 }] } }
+    } }
+    const detail = await api.selectedAtom(7)
+    const hits = await api.searchAtoms('synthetic')
+    check(detail.contentText === 'local backend' && hits[0]?.score === 0.5 && actions.join(',') === 'atom,search',
+      'desktop transport was disabled by the browser network hint')
+  },
   async readOnlyScopeSurvivesStorageRecovery({ api, win, net, sync, reopen }) {
     scopedRows(net)
     const open = win.indexedDB.open

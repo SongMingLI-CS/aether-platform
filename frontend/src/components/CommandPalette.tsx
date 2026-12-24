@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode, KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { searchAtoms } from '../api'
 import { isConnectionUpdate } from '../sync'
@@ -55,21 +55,18 @@ export default function CommandPalette({
     window.addEventListener('aether:mirror-updated', invalidate)
     return () => window.removeEventListener('aether:mirror-updated', invalidate)
   }, [])
-  const [searchStatus, setSearchStatus] = useState<'text' | 'error' | null>(null)
+  const [searchStatus, setSearchStatus] = useState<'text' | 'local' | 'error' | null>(null)
   const [active, setActive] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
 
-  useEffect(() => {
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    dialog.showModal()
     inputRef.current?.focus()
+    return () => dialog.close()
   }, [])
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
 
   // Debounced hybrid semantic search (unless in "command mode" prefixed with `>`).
   useEffect(() => {
@@ -83,7 +80,9 @@ export default function CommandPalette({
     }
     setSearching(true)
     const id = window.setTimeout(() => {
-      searchAtoms(q, 8, textOnly => { if (current && textOnly) setSearchStatus('text') })
+      searchAtoms(q, 8, (textOnly, local) => {
+        if (current && textOnly) setSearchStatus(local ? 'local' : 'text')
+      })
         .then(hits => { if (current) setAtoms(hits.map(h => h.atom)) })
         .catch(() => { if (current) setSearchStatus('error') })
         .finally(() => { if (current) setSearching(false) })
@@ -171,7 +170,11 @@ export default function CommandPalette({
 
   useEffect(() => {
     setActive(0)
-  }, [items.length])
+  }, [items.length, query])
+
+  useEffect(() => {
+    dialogRef.current?.querySelector('.palette-item.active')?.scrollIntoView({ block: 'nearest' })
+  }, [active, items])
 
   function run(item: Item) {
     if (item.type === 'command' && item.command) {
@@ -183,6 +186,7 @@ export default function CommandPalette({
   }
 
   function onKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
     if (e.key === 'ArrowDown') {
       e.preventDefault()
       setActive((a) => Math.min(a + 1, Math.max(0, items.length - 1)))
@@ -197,69 +201,69 @@ export default function CommandPalette({
   }
 
   return (
-    <div className="overlay palette-overlay" onClick={onClose}>
-      <div
-        className="palette"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t('app.commandPalette')}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="palette-input">
-          <SparklesIcon size={18} className="palette-prefix" />
-          <input
-            ref={inputRef}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={onKeyDown}
-            placeholder={t('palette.placeholder')}
-          />
-          <button className="palette-close" onClick={onClose} aria-label={t('settings.close')}>
-            <XIcon size={16} />
-          </button>
-        </div>
-        <div className="palette-list">
-          {searchStatus && (
-            <p className="palette-empty" role="status">
-              {t(searchStatus === 'text' ? 'palette.textOnly' : 'palette.searchError')}
-            </p>
-          )}
-          {items.length === 0 && searchStatus === 'error' ? null : items.length === 0 ? (
-            <div className="palette-empty">{searching ? t('common.loading') : t('palette.noResults')}</div>
-          ) : (
-            items.map((item, i) => {
-              const label = item.type === 'command' ? item.command!.label : item.atom!.contentText
-              const icon = item.type === 'command' ? item.command!.icon : <SparklesIcon size={16} />
-              const hint = item.type === 'command' ? item.command!.hint : `#${item.atom!.id}`
-              const key = item.type === 'command' ? item.command!.id : `atom-${item.atom!.id}`
-              return (
-                <button
-                  key={key}
-                  className={i === active ? 'palette-item active' : 'palette-item'}
-                  onMouseEnter={() => setActive(i)}
-                  onClick={() => run(item)}
-                >
-                  <span className="palette-icon">{icon}</span>
-                  <span className="palette-label">{label}</span>
-                  {hint && <span className="palette-hint">{hint}</span>}
-                </button>
-              )
-            })
-          )}
-        </div>
-        <div className="palette-footer">
-          <span>
-            <kbd>↑</kbd>
-            <kbd>↓</kbd> {t('palette.navigate')}
-          </span>
-          <span>
-            <kbd>↵</kbd> {t('palette.select')}
-          </span>
-          <span>
-            <kbd>esc</kbd> {t('palette.close')}
-          </span>
-        </div>
+    <dialog
+      ref={dialogRef}
+      className="palette"
+      aria-label={t('app.commandPalette')}
+      onCancel={onClose}
+      onClick={e => { if (e.target === e.currentTarget) onClose() }}
+    >
+      <div className="palette-input">
+        <SparklesIcon size={18} className="palette-prefix" />
+        <input
+          ref={inputRef}
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={onKeyDown}
+          aria-label={t('app.quickSearch')}
+          placeholder={t('palette.placeholder')}
+        />
+        <button className="palette-close" onClick={onClose} aria-label={t('settings.close')}>
+          <XIcon size={16} />
+        </button>
       </div>
-    </div>
+      <div className="palette-list">
+        {searchStatus && (
+          <p className="palette-empty" role="status">
+            {t(searchStatus === 'local' ? 'palette.local' : searchStatus === 'text' ? 'palette.textOnly' : 'palette.searchError')}
+          </p>
+        )}
+        {items.length === 0 && searchStatus === 'error' ? null : items.length === 0 ? (
+          <div className="palette-empty">{searching ? t('common.loading') : t('palette.noResults')}</div>
+        ) : (
+          items.map((item, i) => {
+            const label = item.type === 'command' ? item.command!.label : item.atom!.contentText
+            const icon = item.type === 'command' ? item.command!.icon : <SparklesIcon size={16} />
+            const hint = item.type === 'command' ? item.command!.hint
+              : item.atom!.id < 0 ? t('atoms.localOnly') : `#${item.atom!.id}`
+            const key = item.type === 'command' ? item.command!.id : `atom-${item.atom!.id}`
+            return (
+              <button
+                key={key}
+                className={i === active ? 'palette-item active' : 'palette-item'}
+                onMouseEnter={() => setActive(i)}
+                onClick={() => run(item)}
+              >
+                <span className="palette-icon">{icon}</span>
+                <span className="palette-label">{label}</span>
+                {hint && <span className="palette-hint">{hint}</span>}
+              </button>
+            )
+          })
+        )}
+      </div>
+      <div className="palette-footer">
+        <span>
+          <kbd>↑</kbd>
+          <kbd>↓</kbd> {t('palette.navigate')}
+        </span>
+        <span>
+          <kbd>↵</kbd> {t('palette.select')}
+        </span>
+        <span>
+          <kbd>esc</kbd> {t('palette.close')}
+        </span>
+      </div>
+    </dialog>
   )
 }

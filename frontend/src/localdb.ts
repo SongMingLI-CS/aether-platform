@@ -245,10 +245,11 @@ export async function acknowledge(row: Pending, resourceId: number, atom: AtomRe
   })
 }
 
-export async function resolveAtomId(id: number): Promise<number | null> {
+export async function resolveAtomId(id: number, expected?: Library): Promise<number | null> {
   if (id > 0) return id
   return transact('readonly', async ({ meta }) => {
     const current = await mirror(meta)
+    if (expected && !sameLibrary(expected, current.library)) return null
     const value = (await request(meta.get('atom:' + id)))?.value
     return !current.changed && value && sameLibrary(current.library, value.library) ? value.resourceId : null
   })
@@ -372,8 +373,15 @@ export function atomSnapshot(library: Library, offline = false) {
   })
 }
 
-export async function getAllConnections(): Promise<ConnectionResponse[]> {
-  return transact('readonly', async stores => visibleEdges(stores, await mirror(stores.meta)))
+export async function getAllConnections(expected?: Library): Promise<ConnectionResponse[]> {
+  return transact('readonly', async stores => {
+    const current = await mirror(stores.meta)
+    if (expected) {
+      if (current.changed || !sameLibrary(expected, current.library)) throw new Error('知识库已变更，请重新打开页面')
+      if (!current.lastSyncAt) throw new Error('尚无可用的离线连接')
+    }
+    return visibleEdges(stores, current)
+  })
 }
 
 // Read both streams and their visibility rules in one transaction. A pending

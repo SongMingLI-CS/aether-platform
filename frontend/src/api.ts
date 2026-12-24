@@ -1,6 +1,6 @@
 import type { AtomResponse, ConnectionResponse, ConnectionStatus, PageResult } from './types'
 import {
-  getAllAtoms, getAllConnections, getMirror, invalidateAtom, atomSnapshot,
+  getAllConnections, resolveAtomId, invalidateAtom, atomSnapshot,
   graphSnapshot, queueAtom, safeConnection, sameLibrary, type Draft, type Mirror,
 } from './localdb'
 import {
@@ -47,14 +47,38 @@ function paginateConnections(cached: ConnectionResponse[], params: ConnectionQue
   }
 }
 
-export async function searchAtoms(query: string, limit = 20, onMode?: (textOnly: boolean) => void) {
-  const { library } = await readScope()
-  return searchAtomsRaw(query, limit, onMode, library)
+export async function searchAtoms(query: string, limit = 20, onMode?: (textOnly: boolean, local?: boolean) => void) {
+  const { mirror, library } = await readScope()
+  try {
+    return await searchAtomsRaw(query, limit, onMode, library)
+  } catch (error) {
+    if (!isOfflineError(error) || !mirror?.library) throw error
+    const local = await atomSnapshot(mirror.library, true)
+    if (!local.complete) throw error
+    const keyword = query.trim().toLowerCase()
+    if (!keyword || !Number.isSafeInteger(limit) || limit < 1) return []
+    onMode?.(true, true)
+    // Preserve the order of the scoped list, including this library's drafts.
+    // A substring match has no semantic score.
+    return local.atoms.filter(atom => atom.contentText.toLowerCase().includes(keyword))
+      .slice(0, limit).map(atom => ({ atom }))
+  }
 }
 
 export async function selectedAtom(id: number) {
-  requireServerId(id)
+  if (!Number.isSafeInteger(id) || id === 0) throw new Error('无效的笔记编号')
   const { mirror, library } = await readScope()
+  if (id < 0) {
+    if (!mirror?.library) throw new Error('请先核对知识库')
+    const local = await atomSnapshot(mirror.library, true)
+    const draft = local.drafts.find(atom => atom.id === id)
+    if (draft) return draft
+    // Delivery may have finished while the palette or the detail was open.
+    const resolved = await resolveAtomId(id, mirror.library)
+    if (!resolved) throw new Error('本机草稿不可用')
+    id = resolved
+  }
+  requireServerId(id)
   try {
     return await currentAtom(id, library ?? await capabilities())
   } catch (error) {
@@ -65,7 +89,7 @@ export async function selectedAtom(id: number) {
     }
     // A definite 404/409 must never resurrect an old cached row.
     if (!isOfflineError(error) || !mirror?.library) throw error
-    const cached = (await getAllAtoms()).find(atom => atom.id === id)
+    const cached = (await atomSnapshot(mirror.library, true)).atoms.find(atom => atom.id === id)
     if (!cached) throw error
     return cached
   }
@@ -150,13 +174,13 @@ export async function deleteAtom(id: number, version: number): Promise<null> {
 }
 
 async function connections(params: ConnectionQuery, atomId?: number): Promise<PageResult<ConnectionResponse>> {
+  const { mirror, library } = await readScope()
   try {
-    const { library } = await readScope()
     const page = await listConnectionsRaw(params, atomId, library)
     return { ...page, content: page.content.map(safeConnection) }
   } catch (e) {
-    if (!isOfflineError(e) || !(await getMirror()).lastSyncAt) throw e
-    const cached = await getAllConnections()
+    if (!isOfflineError(e) || !mirror?.library) throw e
+    const cached = await getAllConnections(mirror.library)
     const rows = atomId ? cached.filter(c => c.sourceAtomId === atomId || c.targetAtomId === atomId) : cached
     return paginateConnections(rows, params)
   }

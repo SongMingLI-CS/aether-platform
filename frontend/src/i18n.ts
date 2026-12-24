@@ -118,9 +118,11 @@ const zh = {
   'sync.retry': '重新核对',
   'sync.onlineOnly': '新建支持离线保存。删除、手工连线和反馈需联网确认。',
   'sync.original': '本机原文',
+  'palette.local': '当前离线，仅按关键词查找本机笔记和待同步草稿。',
   'palette.textOnly': '语义检索暂不可用，仅显示关键词结果。',
   'palette.searchError': '查询失败，请稍后重试。',
 
+  'app.quickSearch': '搜索笔记与命令',
   'app.commandPalette': '命令面板',
   'palette.placeholder': '输入指令或搜索原子…',
   'palette.noResults': '无匹配结果',
@@ -294,9 +296,11 @@ const en: Record<keyof typeof zh, string> = {
   'sync.retry': 'Recheck',
   'sync.onlineOnly': 'Creation works offline. Deletion, linking and feedback require a connection.',
   'sync.original': 'Local copy',
+  'palette.local': 'Offline. Searching by keyword in notes and drafts on this device.',
   'palette.textOnly': 'Semantic search unavailable. Showing keyword results only.',
   'palette.searchError': 'Search failed. Try again.',
 
+  'app.quickSearch': 'Search notes and commands',
   'app.commandPalette': 'Command palette',
   'palette.placeholder': 'Type a command or search atoms…',
   'palette.noResults': 'No results',

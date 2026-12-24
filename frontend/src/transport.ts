@@ -42,6 +42,12 @@ export class ApiError extends Error {
   }
 }
 
+// Electron speaks to a loopback service through the main process. Losing
+// internet connectivity alone says nothing about that service's availability.
+export function browserOffline() {
+  return !window.aether?.invokeBackend && navigator.onLine === false
+}
+
 async function request<T>(command: BackendCommand, path: string, init: RequestInit = {},
     onMode?: (textOnly: boolean) => void): Promise<T> {
   const unwrap = (status: number, body: Result<T>, mode?: string | null, retryAfter?: string) => {
@@ -59,6 +65,7 @@ async function request<T>(command: BackendCommand, path: string, init: RequestIn
     if ('offline' in res) throw new TypeError('Local backend unavailable')
     return unwrap(res.status, res.body as Result<T>, res.searchMode, res.retryAfter)
   }
+  if (browserOffline()) throw new TypeError('Browser is offline')
   const headers = new Headers(init.headers)
   if (init.body) headers.set('Content-Type', 'application/json')
   const controller = new AbortController()

@@ -4,7 +4,7 @@ import {
   sameLibrary, transition, type Library, type LocalMutation, type Mirror, type Pending,
 } from './localdb'
 import {
-  ApiError, InvalidResponse, VersionCheckUnavailable, createAtomRaw, currentAtom, deleteAtomRaw,
+  ApiError, browserOffline, InvalidResponse, VersionCheckUnavailable, createAtomRaw, currentAtom, deleteAtomRaw,
   deleteWithReceipt, deletionConfirmed, fetchMirror, isOfflineError, readCapabilities, receipt,
 } from './transport'
 import type { ConnectionResponse } from './types'
@@ -182,7 +182,7 @@ export async function readScope() {
 
 export function withLibrary<T>(fn: (library: Library, supportsDeleteReceipt: boolean) => Promise<T>, options?: { requireVersion: boolean }): Promise<T> {
   return exclusive(async () => {
-    if (!navigator.onLine) throw new Error('此操作需要联网确认')
+    if (browserOffline()) throw new Error('此操作需要联网确认')
     // A mutation of an existing ID cannot be the first identity observation.
     // null denotes an unscoped, read-only window opened without durable storage.
     const before = options?.requireVersion ? await accessMirror() : undefined
@@ -279,7 +279,7 @@ async function sendDeletion(row: PendingDelete) {
 
 async function deletionUpdated() {
   notifyMirror()
-  try { await refresh(navigator.onLine ? 'idle' : 'offline') }
+  try { await refresh(browserOffline() ? 'offline' : 'idle') }
   catch { emit({ status: 'error' }) }
 }
 
@@ -349,7 +349,7 @@ function readCatalogue(background: boolean): Promise<CatalogueResult> {
   if (!background) explicitRefresh = true
   if (catalogueRead) return catalogueRead
   catalogueRead = exclusive<CatalogueResult>(async () => {
-    if (!navigator.onLine) {
+    if (browserOffline()) {
       await refresh('offline')
       return 'offline'
     }
@@ -377,7 +377,7 @@ async function probeCatalogue() {
   try {
     const recovering = versionedCatalogue === undefined || libraryChanged
     const before = await inspectLibrary()
-    if (document.visibilityState !== 'visible' || !navigator.onLine) return
+    if (document.visibilityState !== 'visible' || browserOffline()) return
     const mirror = await getMirror()
     if (recovering || before.catalogueRevision !== mirror.catalogueRevision) {
       const updated = await updateMirror(before, !recovering)
@@ -397,7 +397,7 @@ async function probeCatalogue() {
 }
 
 async function synchronize(force: boolean, periodic: boolean) {
-  if (!navigator.onLine) return refresh('offline')
+  if (browserOffline()) return refresh('offline')
   const all = await listMutations()
   const now = Date.now()
   // Unlike an isolated item failure, a 429 or a 503 with Retry-After
@@ -479,7 +479,7 @@ export function startSync(): void {
   const resume = () => {
     window.clearTimeout(resumeTimer)
     resumeTimer = window.setTimeout(() => {
-      if (document.visibilityState !== 'visible' || !navigator.onLine) return
+      if (document.visibilityState !== 'visible' || browserOffline()) return
       // Another foreground transition may postdate the in-flight snapshot.
       // Coalesce all such transitions into one follow-up, only while visible.
       if (!catalogueRead) {
@@ -488,7 +488,7 @@ export function startSync(): void {
         waitingForCatalogue = true
         void catalogueRead.then(() => {
           waitingForCatalogue = false
-          if (document.visibilityState === 'visible' && navigator.onLine) resume()
+          if (document.visibilityState === 'visible' && !browserOffline()) resume()
         })
       }
     }, 120)
@@ -504,7 +504,9 @@ export function startSync(): void {
   })
   window.addEventListener('pageshow', event => { if (event.persisted) resume() })
   window.addEventListener('online', () => void pull())
-  window.addEventListener('offline', () => emit({ status: libraryChanged ? 'changed' : 'offline' }))
+  window.addEventListener('offline', () => {
+    if (browserOffline()) emit({ status: libraryChanged ? 'changed' : 'offline' })
+  })
   void pull()
   window.setInterval(() => void schedule(false, false, true), 5000)
 }

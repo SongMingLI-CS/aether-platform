@@ -39,6 +39,7 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
   const [debouncedKeyword, setDebouncedKeyword] = useState('')
   const [contentType, setContentType] = useState<ContentType | ''>('')
   const [atoms, setAtoms] = useState<AtomResponse[]>([])
+  const detailId = selectedId === undefined ? undefined : atoms[0]?.id ?? selectedId
   const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
@@ -140,7 +141,7 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
         .then(atom => {
           if (version !== queryVersion.current) return
           setAtoms([atom])
-          setExpandedId(atom.id)
+          setExpandedId(atom.id > 0 ? atom.id : null)
           setTotal(1)
         })
         .catch(() => { if (version === queryVersion.current) setError(t('atoms.unavailable')) })
@@ -279,7 +280,7 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
     setConfirmDelete(null)
     try {
       await deleteAtom(atom.id, atom.version)
-      if (atom.id === selectedId) onBack()
+      if (selectedId !== undefined) onBack()
       setExpandedId(null)
       setReloadKey(k => k + 1)
       showSnack({ message: t('snackbar.deleted') })
@@ -381,9 +382,9 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
       )}
 
       <div className="card toolbar">
-        {selectedId !== undefined ? (
+        {detailId !== undefined ? (
           <button type="button" className="btn selected-atom" onClick={onBack}>
-            <XIcon size={16} /> #{selectedId} · {t('atoms.back')}
+            <XIcon size={16} /> {detailId > 0 ? '#' + detailId : t('atoms.localOnly')} · {t('atoms.back')}
           </button>
         ) : <>
           <div className="search-field">

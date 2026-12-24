@@ -8,11 +8,11 @@ import ShortcutsPanel from './components/ShortcutsPanel'
 import CommandPalette from './components/CommandPalette'
 import SyncStatus from './components/SyncStatus'
 import WindowControls from './components/WindowControls'
-import { GearIcon, MoonIcon, SparklesIcon, SunIcon } from './components/Icons'
+import { GearIcon, MoonIcon, SearchIcon, SparklesIcon, SunIcon } from './components/Icons'
 import { useSettings } from './settings'
 import { isMacPlatform } from './platform'
 import { existingIdRestriction, startSync, subscribe } from './sync'
-import { ApiError } from './transport'
+import { ApiError, browserOffline } from './transport'
 import { pingBackend } from './api'
 
 type BackendState = 'loading' | 'online' | 'offline'
@@ -74,13 +74,14 @@ export default function App() {
     let timer: number | undefined
     let syncInterrupted = false
     const offline = () => {
+      if (!browserOffline()) return
       window.clearTimeout(timer)
       generation++
       pending = false
       setState('offline')
     }
     const check = () => {
-      if (!navigator.onLine) return offline()
+      if (browserOffline()) return offline()
       if (pending || document.visibilityState === 'hidden') return
       window.clearTimeout(timer)
       if (retryAt > Date.now()) {
@@ -225,6 +226,15 @@ export default function App() {
               </div>
               <SyncStatus notice={notice} />
             </div>
+            <button
+              className="icon-btn open-palette"
+              onClick={() => setPaletteOpen(true)}
+              aria-haspopup="dialog"
+              title={`${t('app.quickSearch')} (${isMac ? '⌘K' : 'Ctrl+K'})`}
+              aria-label={t('app.quickSearch')}
+            >
+              <SearchIcon />
+            </button>
             <button
               className="icon-btn"
               onClick={toggleTheme}
