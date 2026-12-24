@@ -86,6 +86,21 @@ async function verify(file, phase, root, hosted, origin) {
       })
       const draft = '切换页面前的未提交草稿'
       await box.fill(draft)
+      // This backend always returns 503. Pending notes without a verified library
+      // stay in Sync details and must never appear as searchable catalogue hits.
+      await page.locator('.open-palette').click()
+      const palette = page.locator('dialog.palette[open]')
+      const query = palette.locator('input')
+      await query.waitFor({timeout: 15000})
+      strict(await query.evaluate(el => el === document.activeElement))
+      await query.fill('待同步的合成笔记')
+      await palette.getByRole('status').filter({hasText: /查询失败|Search failed/}).waitFor({timeout: 15000})
+      strict.equal(await palette.locator('.palette-item').count(), 0)
+      await page.keyboard.press('Escape')
+      await palette.waitFor({state: 'hidden'})
+      strict.equal(await box.inputValue(), draft)
+      strict.deepEqual(await outbox(page), initial)
+      console.log('PASS packaged search withheld unbound notes and preserved the editor')
       const tabs = page.getByRole('tab')
       await tabs.nth(2).click()
       await page.locator('.graph-view').waitFor()

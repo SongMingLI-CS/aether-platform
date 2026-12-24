@@ -62,4 +62,7 @@ jobs:
       - name: Check touch layouts with the built app and synthetic responses
         run: |
           npm ci --prefix scripts/desktop --ignore-scripts --no-audit --no-fund
-          CHROME_BIN="$(command -v google-chrome)" node scripts/desktop/check-web.cjs
+          # Use the browser revision paired with our locked driver. The storage
+          # regression above still exercises the runner's system Chrome directly.
+          node scripts/desktop/node_modules/playwright-core/cli.js install --only-shell chromium
+          env -u CHROME_BIN node scripts/desktop/check-web.cjs
