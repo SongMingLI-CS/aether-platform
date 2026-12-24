@@ -133,6 +133,8 @@ FROM discovery_work GROUP BY work_kind, quarantined;
 
 打开图谱时才会加载可视化组件。普通模式下搜索正文或输入 `#编号` 可定位笔记，方向键可选中结果，回车确认，Esc 收起列表。连接模式下可以点选或搜索两条笔记，也可以把节点拖到另一节点上。图谱和笔记列表均先展示双方内容，确认后才发出创建请求。没有收到回执时先刷新核对。离线只读时不可建边。
 
+[持续集成](.github/workflows/ci.yml) 在主分支、当前开发分支和拉取请求上运行。后端使用 JDK 21 和 Testcontainers 检验真实 MySQL，前端按锁文件构建并运行图谱、桌面接口和 Chrome 离线回归。开发分支推送不会触发版本发布。
+
 前端目录运行 `node --experimental-strip-types --test tests/desktop.test.cjs tests/graph.test.mjs` 检查桌面接口、搜索和标签位置。运行 `node tests/run-offline.cjs` 需要 Chrome。Windows 构建在 `npm ci` 后运行 `npm run dist:win -- --publish never`，生成 x64 NSIS 安装包。安装包只含客户端，后端与数据库需单独启动。
 
 ### 🖥 Electron 桌面弹窗（Epic 3）
