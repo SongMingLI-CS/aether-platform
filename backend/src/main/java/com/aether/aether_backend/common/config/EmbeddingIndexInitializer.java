@@ -6,6 +6,7 @@ import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.annotation.Order;
@@ -27,15 +28,23 @@ public class EmbeddingIndexInitializer {
     private final DiscoveryWorkQueue queue;
     private final VectorStore vectorStore;
     private final LongSupplier nanoTime;
+    private final String repairId;
     private int failures;
     private long retryAt;
 
     @Autowired
-    public EmbeddingIndexInitializer(DiscoveryWorkQueue queue, VectorStore vectorStore) {
-        this(queue, vectorStore, System::nanoTime);
+    public EmbeddingIndexInitializer(DiscoveryWorkQueue queue, VectorStore vectorStore,
+            @Value("${aether.discovery.repair-id:}") String repairId) {
+        this(queue, vectorStore, System::nanoTime, repairId);
     }
 
     EmbeddingIndexInitializer(DiscoveryWorkQueue queue, VectorStore vectorStore, LongSupplier nanoTime) {
+        this(queue, vectorStore, nanoTime, "");
+    }
+
+    private EmbeddingIndexInitializer(DiscoveryWorkQueue queue, VectorStore vectorStore,
+            LongSupplier nanoTime, String repairId) {
+        this.repairId = repairId.trim();
         this.nanoTime = nanoTime;
         this.queue = queue;
         this.vectorStore = vectorStore;
@@ -56,6 +65,10 @@ public class EmbeddingIndexInitializer {
             return;
         }
         planIndex(existing);
+        if (!repairId.isEmpty()) queue.requestIndexRepair(repairId);
+        int pages = 0;
+        while (queue.enqueueRepairPage()) pages++;
+        if (pages > 0) log.info("Planned {} index repair page(s). Check discovery_work for completion.", pages);
         failures = 0;
     }
 

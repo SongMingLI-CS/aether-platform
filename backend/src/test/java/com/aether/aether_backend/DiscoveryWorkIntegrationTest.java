@@ -993,6 +993,88 @@ class DiscoveryWorkIntegrationTest {
     }
 
     @Test
+    void requestedRepairReindexesMissingPointsAndRemovesTombstonesWithoutChangingManualDecisions() {
+        long first = historical("first historical note");
+        long missing = historical("second historical note");
+        long gone = create("old deleted text");
+        atoms.delete(gone, 0L);
+        jdbc.update("DELETE FROM discovery_work WHERE atom_id=?", gone);
+        index.upsert(first, 0L, embedding.embed("first historical note"));
+        index.upsert(gone, 0L, embedding.embed("old deleted text"));
+        var manual = connections.createManual(first, missing);
+        long leased = create("in progress");
+        var lease = queue.claim().orElseThrow();
+        assertThat(lease.atomId()).isEqualTo(leased);
+        long held = create("quarantined");
+        jdbc.update("UPDATE discovery_work SET quarantined=1,attempts=3 WHERE atom_id=?", held);
+        String request = "repair-" + first;
+        try {
+            queue.requestIndexRepair(request);
+            long outside = historical("outside the repair snapshot");
+            queue.requestIndexRepair(request);
+            initializer.indexExistingAtoms();
+            assertThat(count(outside)).isZero();
+            assertThat(queue.current(lease)).isTrue();
+            assertThat(jdbc.queryForObject("SELECT attempts FROM discovery_work WHERE atom_id=? AND quarantined=1",
+                    Integer.class, held)).isEqualTo(3);
+            assertThat(jdbc.queryForObject("SELECT work_kind FROM discovery_work WHERE atom_id=?",
+                    String.class, gone)).isEqualTo("REMOVE");
+            assertThat(jdbc.queryForObject("SELECT index_only FROM discovery_work WHERE atom_id=?",
+                    Boolean.class, missing)).isTrue();
+            for (int i = 0; i < 3; i++) assertThat(worker.runOne()).isTrue();
+            assertThat(index.size()).isEqualTo(2);
+            assertThat(index.search(embedding.embed("second historical note"), 10))
+                    .extracting(ScoredAtom::atomId).containsExactlyInAnyOrder(first, missing);
+            assertThat(pairs.findByAtomPair(first, missing).orElseThrow().getId()).isEqualTo(manual.id());
+            assertThat(pairs.count()).isOne();
+            queue.requestIndexRepair(request);
+            assertThat(queue.enqueueRepairPage()).isFalse();
+            assertThat(count(first) + count(missing) + count(gone)).isZero();
+        } finally {
+            jdbc.update("DELETE FROM vector_repair_request WHERE request_id=?", request);
+        }
+    }
+
+    @Test
+    void repairResumesAfterOnePageWithoutReplayingAcknowledgedRows() {
+        long first = historical("already queued");
+        long last = first;
+        for (int i = 0; i < 128; i++) last = historical("historical note " + i);
+        String request = "resume-" + first;
+        try {
+            queue.requestIndexRepair(request);
+            assertThat(queue.enqueueRepairPage()).isTrue();
+            assertThat(count(first)).isOne();
+            assertThat(count(last)).isZero();
+            assertThat(worker.runOne()).isTrue();
+            assertThat(count(first)).isZero();
+            initializer.indexExistingAtoms();
+            assertThat(count(first)).isZero();
+            assertThat(count(last)).isOne();
+            assertThat(queue.enqueueRepairPage()).isFalse();
+            assertThat(jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM vector_repair_request
+                    WHERE request_id=? AND after_id=through_id AND planned_at IS NOT NULL
+                    """, Integer.class, request)).isOne();
+        } finally {
+            jdbc.update("DELETE FROM vector_repair_request WHERE request_id=?", request);
+        }
+    }
+
+    @Test
+    void emptyRepairCompletesAndInvalidIdsAreRejected() {
+        assertThatThrownBy(() -> queue.requestIndexRepair("not a valid request")).isInstanceOf(IllegalArgumentException.class);
+        try {
+            queue.requestIndexRepair("empty");
+            assertThat(queue.enqueueRepairPage()).isTrue();
+            assertThat(queue.enqueueRepairPage()).isFalse();
+            assertThat(queue.claim()).isEmpty();
+        } finally {
+            jdbc.update("DELETE FROM vector_repair_request WHERE request_id='empty'");
+        }
+    }
+
+    @Test
     void anUpgradeResumesOnANonemptyIndexWithoutTakingOverExistingJobs() {
         long already = historical("previously refreshed");
         index.upsert(already, 0L, embedding.embed("previously refreshed"));

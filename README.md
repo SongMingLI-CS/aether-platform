@@ -97,19 +97,33 @@ curl -N 'http://localhost:8080/api/v1/connections/stream'
 
 ### 🧠 本地 AI provider（Ollama BGE + Qdrant）
 
-默认使用**零依赖**的 `fingerprint` 向量 + 内存向量库，开箱即跑。要接入真实本地语义模型与向量库：
+默认用本地指纹向量和内存索引。以下命令在已配置数据库和回环端口的开发环境中运行。容器使用服务名访问 Ollama 和 Qdrant。切换模型或向量维数时指定一个新集合，保留原集合以便回退。
 
 ```bash
-# 1) 拉起 Ollama 与 Qdrant（可选的 ai profile）
-docker compose --profile ai up -d
-# 2) 拉取一个本地 BGE 模型（首次）
-docker exec -it aether-ollama ollama pull bge-m3
-# 3) 以 provider 覆盖默认实现（见 backend/.env.example 的同名环境变量）
+docker compose --profile ai up -d ollama qdrant
+docker compose --profile ai exec ollama ollama pull bge-m3
 export AETHER_EMBEDDING_PROVIDER=ollama
 export AETHER_VECTORSTORE_PROVIDER=qdrant
+export AETHER_VECTORSTORE_QDRANT_COLLECTION=aether_bge_m3
+docker compose --profile ai up -d --build
 ```
 
-`EmbeddingClient`（`fingerprint` / `ollama`）与 `VectorStore`（`memory` / `qdrant`）均为可插拔接口，配置见 `backend/src/main/resources/application.properties`。
+只检查 Qdrant 时可以保留 `fingerprint` 并指定独立集合。内存索引随进程结束而丢失。Qdrant 无法访问时可用文字搜索，恢复后工作线程按退避策略重试。
+
+#### 从部分丢失的向量索引恢复
+
+升级至 V12 后，可在启动前临时设置 `AETHER_DISCOVERY_REPAIR_ID=restore-20261224-01`，重建后端容器或重启应用。编号为 1 至 64 个字符，首位为英文字母或数字，其余还可以使用点、短横线和下划线。每次新修复换一个编号，同一个编号不会重复创建计划。配置可在请求登记后移除，已登记的计划重启后会继续。
+
+修复只以当前 MySQL 知识库为准，按主键每页最多 128 条，重新写入存活笔记的向量并清理软删除笔记的向量。已有任务、租约、退避、隔离状态和人工连接保持不变。不会清空集合，也不会替用户重新决定关联。请确认集合只属于该库且模型维度匹配。全量重算会调用所选向量服务，建议安排在低峰时段。
+
+```sql
+SELECT request_id, after_id, through_id, planned_at
+FROM vector_repair_request ORDER BY requested_at DESC LIMIT 5;
+SELECT work_kind, quarantined, COUNT(*) AS remaining, MIN(enqueued_at) AS oldest
+FROM discovery_work GROUP BY work_kind, quarantined;
+```
+
+`planned_at` 有值代表任务已入队。另需核对待办与隔离项，并抽查修改过、已删除和仍存活的笔记。修复不自动重置隔离任务。若要暂停工作线程，可设置 `AETHER_DISCOVERY_WORKER_ENABLED=false` 并重启，保留数据库和原集合。
 
 ### 🖥 Electron 桌面弹窗（Epic 3）
 

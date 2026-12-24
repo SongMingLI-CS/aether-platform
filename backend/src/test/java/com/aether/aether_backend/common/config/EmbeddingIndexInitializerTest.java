@@ -30,6 +30,7 @@ class EmbeddingIndexInitializerTest {
         verify(queue).enqueueBootstrapPage(151, 900);
         verify(queue).enqueueBootstrapPage(899, 900);
         verify(store).size();
+        verify(queue).enqueueRepairPage();
         verifyNoMoreInteractions(store, queue);
     }
 
@@ -38,8 +39,24 @@ class EmbeddingIndexInitializerTest {
         when(store.size()).thenReturn(1);
         initializer.indexExistingAtoms();
         verify(queue).enqueueRevisionPage();
+        verify(queue).enqueueRepairPage();
         verify(store).size();
         verifyNoMoreInteractions(store, queue);
+    }
+
+    @Test
+    void repairRequiresExplicitIdAndAConfirmedInventory() {
+        when(store.size()).thenThrow(new IllegalStateException("offline")).thenReturn(5);
+        when(queue.enqueueRepairPage()).thenReturn(true, true, false);
+        var requested = new EmbeddingIndexInitializer(queue, store, "restore-01");
+        requested.indexExistingAtoms();
+        verifyNoInteractions(queue);
+        requested.indexExistingAtoms();
+        var order = inOrder(queue);
+        order.verify(queue).enqueueRevisionPage();
+        order.verify(queue).requestIndexRepair("restore-01");
+        order.verify(queue, times(3)).enqueueRepairPage();
+        verifyNoMoreInteractions(queue);
     }
 
     @Test
@@ -68,6 +85,7 @@ class EmbeddingIndexInitializerTest {
         schedule.tick();
         var order = inOrder(queue, worker);
         order.verify(queue, times(2)).enqueueRevisionPage();
+        order.verify(queue).enqueueRepairPage();
         order.verify(worker, times(2)).runOne();
         verify(store, times(2)).size();
         verifyNoMoreInteractions(store, queue, worker);
@@ -97,6 +115,7 @@ class EmbeddingIndexInitializerTest {
         order.verify(queue).bootstrapUpperBound();
         order.verify(queue).enqueueBootstrapPage(0L, 12L);
         order.verify(queue).coveredRevisionScan(12L);
+        order.verify(queue).enqueueRepairPage();
         order.verify(worker, times(2)).runOne();
         verify(store, times(3)).size();
         verifyNoMoreInteractions(store, queue, worker);

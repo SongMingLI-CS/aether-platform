@@ -28,6 +28,15 @@ services:
       SERVER_ADDRESS: "0.0.0.0"
       DB_URL: jdbc:mysql://mysql:3306/aether_db?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true
       DB_USERNAME: root
+      AETHER_EMBEDDING_PROVIDER: "${AETHER_EMBEDDING_PROVIDER:-fingerprint}"
+      AETHER_EMBEDDING_OLLAMA_BASE_URL: "http://ollama:11434"
+      AETHER_EMBEDDING_OLLAMA_MODEL: "${AETHER_EMBEDDING_OLLAMA_MODEL:-bge-m3}"
+      AETHER_EMBEDDING_OLLAMA_DIMENSIONS: "${AETHER_EMBEDDING_OLLAMA_DIMENSIONS:-1024}"
+      AETHER_VECTORSTORE_PROVIDER: "${AETHER_VECTORSTORE_PROVIDER:-memory}"
+      AETHER_VECTORSTORE_QDRANT_BASE_URL: "http://qdrant:6333"
+      AETHER_VECTORSTORE_QDRANT_COLLECTION: "${AETHER_VECTORSTORE_QDRANT_COLLECTION:-aether_atoms}"
+      AETHER_DISCOVERY_REPAIR_ID: "${AETHER_DISCOVERY_REPAIR_ID:-}"
+      AETHER_DISCOVERY_WORKER_ENABLED: "${AETHER_DISCOVERY_WORKER_ENABLED:-true}"
       DB_PASSWORD: ${DB_PASSWORD:-aether-dev-password}
     ports:
       - "127.0.0.1:${BACKEND_PORT:-8080}:8080"
@@ -61,7 +70,7 @@ services:
       - aether-ollama-data:/root/.ollama
 
   qdrant:
-    image: qdrant/qdrant
+    image: qdrant/qdrant:v1.21.0
     profiles: [ai]
     container_name: aether-qdrant
     restart: unless-stopped

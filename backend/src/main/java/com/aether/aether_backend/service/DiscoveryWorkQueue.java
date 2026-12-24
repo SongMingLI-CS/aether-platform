@@ -95,6 +95,10 @@ public class DiscoveryWorkQueue {
      * backoff or quarantine, including when a partially prepared scan restarts. */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public long enqueueBootstrapPage(long after, long through) {
+        return enqueuePage(after, through, false);
+    }
+
+    private long enqueuePage(long after, long through, boolean includeDeleted) {
         var ids = jdbc.queryForList("""
                 SELECT id FROM t_knowledge_atom FORCE INDEX (PRIMARY)
                 WHERE id>? AND id<=? ORDER BY id LIMIT 128 FOR UPDATE
@@ -105,12 +109,50 @@ public class DiscoveryWorkQueue {
         // run discovery. Only their FIRST attempt receives the early deadline.
         jdbc.update("""
                 INSERT INTO discovery_work(atom_id,target_version,work_kind,available_at,enqueued_at,index_only)
-                SELECT a.id,a.version,'INDEX','1970-01-01 00:00:00',UTC_TIMESTAMP(6),1
-                FROM t_knowledge_atom a WHERE a.id>? AND a.id<=? AND a.is_deleted=0
+                SELECT a.id,a.version,IF(a.is_deleted=1,'REMOVE','INDEX'),'1970-01-01 00:00:00',UTC_TIMESTAMP(6),1
+                FROM t_knowledge_atom a WHERE a.id>? AND a.id<=? AND (a.is_deleted=0 OR ?)
                 ORDER BY a.id
                 ON DUPLICATE KEY UPDATE atom_id=discovery_work.atom_id
-                """, after, end);
+                """, after, end, includeDeleted);
         return end;
+    }
+
+    /** A stable request id makes restarts and duplicate startup events harmless. */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void requestIndexRepair(String id) {
+        if (id == null || !id.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,63}")) {
+            throw new IllegalArgumentException("Invalid index repair id");
+        }
+        jdbc.update("""
+                INSERT INTO vector_repair_request(request_id,through_id,requested_at)
+                VALUES(?,?,UTC_TIMESTAMP(6))
+                ON DUPLICATE KEY UPDATE request_id=vector_repair_request.request_id
+                """, id, bootstrapUpperBound());
+    }
+
+    private record Repair(String id, long after, long through) {}
+
+    /** Resume even if the startup flag has since been removed. This scans only
+     * the requested finite snapshot and does not promote old notes to discovery. */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean enqueueRepairPage() {
+        var rows = jdbc.query("""
+                SELECT request_id, after_id, through_id FROM vector_repair_request
+                WHERE planned_at IS NULL ORDER BY requested_at, request_id LIMIT 1 FOR UPDATE
+                """, (rs, n) -> new Repair(rs.getString(1), rs.getLong(2), rs.getLong(3)));
+        if (rows.isEmpty()) return false;
+        var request = rows.getFirst();
+        long next = request.after() == request.through() ? request.through()
+                : enqueuePage(request.after(), request.through(), true);
+        if ((next <= request.after() && next != request.through()) || next > request.through()) {
+            throw new IllegalStateException("Invalid repair cursor");
+        }
+        jdbc.update("""
+                UPDATE vector_repair_request SET after_id=?,
+                    planned_at=IF(?=through_id, UTC_TIMESTAMP(6), NULL)
+                WHERE request_id=?
+                """, next, next, request.id());
+        return true;
     }
 
     private record Cursor(long after, long through) {}
