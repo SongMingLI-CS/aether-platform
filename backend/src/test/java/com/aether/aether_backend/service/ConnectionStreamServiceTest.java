@@ -1,6 +1,7 @@
 package com.aether.aether_backend.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 
 import java.time.Instant;
 
@@ -22,6 +23,26 @@ class ConnectionStreamServiceTest {
 
         assertThat(emitter).isNotNull();
         service.shutdown();
+    }
+
+    @Test
+    void shutdownCompletesAllOpenStreamsBeforeTomcatWaitsForRequests() {
+        SseEmitter first = service.subscribe();
+        SseEmitter second = service.subscribe();
+
+        service.shutdown();
+        service.shutdown();
+
+        assertThatIllegalStateException().isThrownBy(() -> first.send("closed"));
+        assertThatIllegalStateException().isThrownBy(() -> second.send("closed"));
+    }
+
+    @Test
+    void lateSubscriptionDuringShutdownReturnsAnAlreadyCompletedStream() {
+        service.shutdown();
+
+        SseEmitter late = service.subscribe();
+        assertThatIllegalStateException().isThrownBy(() -> late.send("closed"));
     }
 
     @Test

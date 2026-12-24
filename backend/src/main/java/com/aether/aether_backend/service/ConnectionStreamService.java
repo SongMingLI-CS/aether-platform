@@ -10,8 +10,10 @@ import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.transaction.event.TransactionalEventListener;
+import org.springframework.context.event.ContextClosedEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import com.aether.aether_backend.domain.event.ConnectionDiscoveredEvent;
@@ -38,8 +40,12 @@ public class ConnectionStreamService {
         return t;
     });
 
-    public SseEmitter subscribe() {
+    public synchronized SseEmitter subscribe() {
         SseEmitter emitter = new SseEmitter(NO_TIMEOUT);
+        if (heartbeat.isShutdown()) {
+            emitter.complete();
+            return emitter;
+        }
         emitters.add(emitter);
         ScheduledFuture<?> beat = heartbeat.scheduleAtFixedRate(
                 () -> send(emitter, SseEmitter.event().comment("ping")),
@@ -74,8 +80,15 @@ public class ConnectionStreamService {
         }
     }
 
+    // ContextClosedEvent precedes Tomcat's graceful drain. Waiting until bean
+    // destruction leaves active SSE requests open through the drain timeout.
+    @EventListener(ContextClosedEvent.class)
     @PreDestroy
-    public void shutdown() {
+    public synchronized void shutdown() {
         heartbeat.shutdownNow();
+        for (SseEmitter emitter : emitters) {
+            emitter.complete();
+        }
+        emitters.clear();
     }
 }
