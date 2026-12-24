@@ -19,7 +19,7 @@ const links = [0, 1].map(i => ({
 
 // A real ephemeral origin also exercises module loading, HTTP and IndexedDB.
 // Avoid intercepting the initial navigation through the browser automation protocol.
-async function serve(assets, errors, draft) {
+async function serve(assets, errors, draft, graphFailures = 0) {
   const libraryId = '11223344-1111-4321-8000-123456789012'
   const rows = [...notes]
   const creates = []
@@ -59,6 +59,10 @@ async function serve(assets, errors, draft) {
       }
       assert.equal(req.method, 'GET')
       if (assets.has(path)) {
+        if (path.startsWith('/assets/GraphView-') && graphFailures > 0) {
+          graphFailures--
+          return res.writeHead(503).end()
+        }
         const asset = assets.get(path)
         res.writeHead(200, { 'Content-Type': asset.contentType })
         return res.end(asset.body)
@@ -92,6 +96,74 @@ async function serve(assets, errors, draft) {
     server.closeAllConnections()
     return closed
   } }
+}
+
+// Keep the first offline visit separate from an interrupted network fetch.
+// Several engines remember a failed import until the document is destroyed.
+async function testGraphRecovery(browser, assets, offline) {
+  const context = await browser.newContext({ locale: 'zh-CN', viewport: { width: 390, height: 844 }, hasTouch: true })
+  const draft = '河岸的黄昏 · 尚未提交'
+  const errors = []
+  const fixture = await serve(assets, errors, draft, offline ? 0 : 2)
+  try {
+    const page = await context.newPage()
+    page.setDefaultTimeout(20000)
+    page.on('pageerror', e => errors.push(e.message))
+    page.on('crash', () => errors.push('Page crashed'))
+    let navigations = 0
+    const urls = []
+    page.on('framenavigated', frame => { if (frame === page.mainFrame()) navigations++ })
+    page.on('request', req => {
+      const url = new URL(req.url())
+      if (url.origin !== fixture.origin) errors.push('Unexpected origin')
+      if (url.pathname.startsWith('/assets/GraphView-')) urls.push(url.href)
+    })
+    await page.goto(fixture.origin, { waitUntil: 'domcontentloaded' })
+    await page.locator('.sync-toggle .dot.ok').waitFor()
+    await page.locator('.atom-content').first().waitFor()
+    const editor = page.locator('form.composer textarea')
+    const retry = page.getByRole('alert').getByRole('button', { name: '重新加载' })
+    const tab = i => page.getByRole('tab').nth(i).tap()
+    await editor.fill(draft)
+    if (offline) {
+      await context.setOffline(true)
+      await page.locator('.sync-toggle').filter({ hasText: '离线' }).waitFor()
+    }
+    await tab(2)
+    await retry.waitFor()
+    assert.equal(urls.length, offline ? 0 : 1)
+    await tab(0)
+    assert.equal(await editor.inputValue(), draft)
+    await tab(2)
+    await retry.waitFor()
+    if (offline) {
+      assert.equal(urls.length, 0)
+      await context.setOffline(false)
+      await page.locator('.sync-toggle .dot.ok').waitFor()
+    }
+    await retry.tap()
+    await page.locator('.graph-canvas canvas').first().waitFor()
+    await page.locator('.graph-search input').fill('离散')
+    await page.locator('.graph-search-item').filter({ hasText: notes[2].contentText }).waitFor()
+    assert.equal(new Set(urls).size, offline ? 1 : 3)
+    assert.equal(urls.length, offline ? 1 : 3)
+    assert.equal(new Set(urls.map(url => new URL(url).pathname)).size, 1)
+    await tab(0)
+    assert.equal(await editor.inputValue(), draft)
+    await context.setOffline(true)
+    await page.locator('.sync-toggle').filter({ hasText: '离线' }).waitFor()
+    await tab(2)
+    await page.locator('.graph-canvas canvas').first().waitFor()
+    await tab(0)
+    assert.equal(await editor.inputValue(), draft)
+    assert.equal(urls.length, offline ? 1 : 3)
+    assert.equal(navigations, 1)
+    assert.equal(fixture.creates.length, 0)
+    assert.deepEqual(errors, [])
+    console.log('PASS graph recovery', offline ? 'first offline visit' : 'two failed downloads', 'draft intact, no navigation or writes')
+  } finally {
+    try { await context.close() } finally { await fixture.close() }
+  }
 }
 
 async function testViewport(browser, assets, language, width, height) {
@@ -345,6 +417,8 @@ async function main() {
   })
   try {
     console.log('Browser', type.name(), browser.version())
+    await testGraphRecovery(browser, assets, true)
+    await testGraphRecovery(browser, assets, false)
     for (const [w, h] of [[320, 568], [360, 740], [390, 844], [412, 860], [768, 1024], [844, 390]]) {
       for (const lang of ['zh', 'en']) await testViewport(browser, assets, lang, w, h)
     }

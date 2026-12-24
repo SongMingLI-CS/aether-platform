@@ -110,7 +110,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const fgRef = useRef<ForceGraphMethods<NodeDatum, LinkDatum> | undefined>(undefined)
   const lastClickRef = useRef<{ id: string; ts: number } | null>(null)
-  const autoFitRef = useRef(false)
+  const cameraRef = useRef<'initial' | 'fit' | 'manual'>('initial')
   const selectedIdRef = useRef<string | null>(null)
   const hoveredIdRef = useRef<string | null>(null)
   const hoveredNeighborsRef = useRef<Set<string>>(new Set())
@@ -216,7 +216,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
     setRefreshing(false)
     setAtoms([])
     setConnections([])
-    autoFitRef.current = false
+    cameraRef.current = 'initial'
     selectedIdRef.current = pendingLocateIdRef.current = hoveredIdRef.current = null
     hoveredLinkIdRef.current = null
     hoveredNeighborsRef.current.clear()
@@ -308,11 +308,13 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
   }
 
   function centerAndZoom(x: number, y: number) {
-    fgRef.current?.centerAt(x, y, 500)
-    fgRef.current?.zoom(2.5, 500)
+    // An outstanding animation must never undo a subsequent Fit or pan.
+    fgRef.current?.centerAt(x, y)
+    fgRef.current?.zoom(2.5)
   }
 
   function locateAtom(atom: AtomResponse) {
+    takeCameraControl()
     const id = String(atom.id)
     selectedIdRef.current = id
     setSearchQuery('')
@@ -369,6 +371,9 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
 
   const nodeRadius = (node: NodeDatum) => Math.max(4, Math.min(node.degree, 12) * 1.4 + 4)
 
+  // Reserve the same outer radius that we paint, including the selection ring.
+  const labelRadius = (node: NodeDatum) => nodeRadius(node) + (node.id === selectedIdRef.current ? 3 : 0)
+
   const labels = useMemo(() => labelFrame(size), [size])
 
   function beginFrame(_ctx: CanvasRenderingContext2D, scale: number) {
@@ -378,7 +383,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
     for (const dot of graphData.nodes as NodeDatum[]) {
       if (dot.x == null || dot.y == null) continue
       const position = view.graph2ScreenCoords(dot.x, dot.y)
-      labels.reserveNode(position, nodeRadius(dot) + (dot.id === selectedIdRef.current ? 3 : 0))
+      labels.reserveNode(position, labelRadius(dot))
     }
   }
 
@@ -411,7 +416,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
       if (position && position.x >= 0 && position.x <= size.width && position.y >= 0 && position.y <= size.height) {
         const label = size.width < 500 ? node.compactLabel : node.label
         const focused = node.id === hoveredId || node.id === selectedIdRef.current
-        const placement = labels.place(position, globalScale, nodeRadius(node), ctx.measureText(label).width, focused)
+        const placement = labels.place(position, globalScale, labelRadius(node), ctx.measureText(label).width, focused)
         if (placement) {
           const { dx, dy, maxWidth } = placement
           // Knock out only the pixels around the glyphs so a link crossing a title stays legible.
@@ -430,7 +435,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
 
     if (node.id === selectedIdRef.current) {
       ctx.beginPath()
-      ctx.arc(x, y, r + 3 / globalScale, 0, 2 * Math.PI)
+      ctx.arc(x, y, labelRadius(node) / globalScale, 0, 2 * Math.PI)
       ctx.lineWidth = 2 / globalScale
       ctx.strokeStyle = palette.accent
       ctx.stroke()
@@ -578,22 +583,33 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
     linking.reviewPair(node.atom, target.atom)
   }
 
+  function takeCameraControl() {
+    pendingLocateIdRef.current = null
+    cameraRef.current = 'manual'
+  }
+
   function onEngineStop() {
-    if (pendingLocateIdRef.current) {
-      const id = pendingLocateIdRef.current
+    const id = pendingLocateIdRef.current
+    if (id) {
       pendingLocateIdRef.current = null
-      const node = graphData.nodes.find((n) => n.id === id) as NodeDatum | undefined
-      if (node && node.x != null && node.y != null) {
-        centerAndZoom(node.x, node.y)
-      }
-    } else if (!autoFitRef.current) {
-      autoFitRef.current = true
-      fgRef.current?.zoomToFit(400, 60)
+      const node = graphData.nodes.find(n => n.id === id) as NodeDatum | undefined
+      if (node && node.x != null && node.y != null) centerAndZoom(node.x, node.y)
+    } else if (cameraRef.current !== 'manual') {
+      fgRef.current?.zoomToFit(0, 60)
     }
+    cameraRef.current = 'manual'
   }
 
   function handleFit() {
-    fgRef.current?.zoomToFit(400, 60)
+    // While the layout is moving its bounds are still changing. Follow them
+    // until the engine stops, unless the user takes control of the viewport.
+    pendingLocateIdRef.current = null
+    cameraRef.current = 'fit'
+    fgRef.current?.zoomToFit(0, 60)
+  }
+
+  function onEngineTick() {
+    if (cameraRef.current === 'fit') fgRef.current?.zoomToFit(0, 60)
   }
 
   function handleRelayout() {
@@ -718,7 +734,12 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
       )}
 
       <div className="card graph-canvas-card">
-        <div ref={containerRef} className="graph-canvas">
+        <div
+          ref={containerRef}
+          className="graph-canvas"
+          onPointerDownCapture={takeCameraControl}
+          onWheelCapture={takeCameraControl}
+        >
           {loading ? (
             <div className="graph-loading">
               <SkeletonList rows={5} />
@@ -758,6 +779,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
                 selectedIdRef.current = null
               }}
               onZoom={onZoom}
+              onEngineTick={onEngineTick}
               onEngineStop={onEngineStop}
               cooldownTicks={150}
               d3VelocityDecay={0.25}

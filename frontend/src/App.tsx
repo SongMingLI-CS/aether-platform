@@ -18,24 +18,55 @@ import { pingBackend } from './api'
 type BackendState = 'loading' | 'online' | 'offline'
 type Tab = 'atoms' | 'connections' | 'graph'
 
-// Fetch the visualization dependency only when the graph opens. A missing
-// chunk during a network change must not unmount the note editor or its draft.
+type GraphModule = typeof import('./components/GraphView')
+let graphModule: Promise<GraphModule> | undefined
+let graphFailures = 0
+
+// Some browsers cache rejected imports for the lifetime of the document.
+// Only change the URL on an explicit retry, keeping the same build and origin.
+function fetchGraph(): Promise<GraphModule> {
+  const file = graphFailures > 0 && document.querySelector<HTMLMetaElement>('meta[name="aether-graph"]')?.content
+  if (file && /^assets\/GraphView-[\w-]+\.js$/.test(file)) {
+    const url = new URL(file, window.location.href)
+    url.searchParams.set('retry', String(graphFailures))
+    return import(/* @vite-ignore */ url.href)
+  }
+  return import('./components/GraphView')
+}
+
+function loadGraphView() {
+  if (!graphModule && !browserOffline()) {
+    graphModule = fetchGraph().catch(error => {
+      graphModule = undefined
+      graphFailures++
+      throw error
+    })
+  }
+  return graphModule
+}
+
 function GraphPanel({ readOnly }: { readOnly: boolean }) {
   const { t } = useSettings()
-  const [View, setView] = useState<typeof import('./components/GraphView').default | null>(null)
-  const [failed, setFailed] = useState(false)
+  const [View, setView] = useState<GraphModule['default'] | null>(null)
+  const [failed, setFailed] = useState<'offline' | 'download' | null>(null)
   useEffect(() => {
     if (failed) return
+    const pending = loadGraphView()
+    if (!pending) {
+      setFailed('offline')
+      return
+    }
     let active = true
-    void import('./components/GraphView').then(module => {
+    void pending.then(module => {
       if (active) setView(() => module.default)
-    }).catch(() => { if (active) setFailed(true) })
+    }).catch(() => { if (active) setFailed('download') })
     return () => { active = false }
   }, [failed])
   if (View) return <View readOnly={readOnly} />
   if (!failed) return <div className="card" role="status">{t('common.loading')}</div>
   return <div className="card" role="alert">
-    {t('graph.loadError')} <button className="btn" onClick={() => setFailed(false)}>{t('atoms.retryConnections')}</button>
+    {t(failed === 'offline' ? 'graph.offline' : 'graph.loadError')}{' '}
+    <button className="btn" onClick={() => setFailed(null)}>{t('atoms.retryConnections')}</button>
   </div>
 }
 
