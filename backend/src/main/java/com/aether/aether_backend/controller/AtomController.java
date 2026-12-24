@@ -61,7 +61,7 @@ public class AtomController {
             @RequestHeader(value = "X-Library-Id", required = false) String library,
             @RequestHeader(value = "X-Library-Epoch", required = false) String epoch) {
         KnowledgeAtom created = operation == null && library == null && epoch == null
-                ? service.create(request)
+                ? operations.legacyWrite(() -> service.create(request))
                 : operations.create(OperationKey.parse(library, epoch, operation), request);
         return ResponseEntity.status(HttpStatus.CREATED)
                 .body(Result.ok(AtomResponse.from(created)));
@@ -102,7 +102,7 @@ public class AtomController {
     public Result<AtomResponse> update(@PathVariable long id,
                                        @Valid @RequestBody AtomUpdateRequest request,
                                        @RequestHeader HttpHeaders headers) {
-        return LibraryRequest.run(headers, operations, () -> Result.ok(AtomResponse.from(
+        return LibraryRequest.write(headers, operations, () -> Result.ok(AtomResponse.from(
                 service.update(id, request, LibraryRequest.expectedVersion(headers)))));
     }
 
@@ -113,7 +113,7 @@ public class AtomController {
             OperationKey key = LibraryRequest.deleteKey(headers);
             return Result.ok(operations.delete(key, id, LibraryRequest.expectedVersion(headers)));
         }
-        return LibraryRequest.run(headers, operations, () -> {
+        return LibraryRequest.write(headers, operations, () -> {
             service.delete(id, LibraryRequest.expectedVersion(headers));
             return Result.ok(null);
         });

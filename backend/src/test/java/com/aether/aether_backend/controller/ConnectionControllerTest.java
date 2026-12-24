@@ -1,5 +1,6 @@
 package com.aether.aether_backend.controller;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -9,7 +10,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.util.List;
+import java.util.function.Supplier;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
@@ -40,6 +43,11 @@ class ConnectionControllerTest {
 
     @MockBean
     private com.aether.aether_backend.service.OperationService operations;
+
+    @BeforeEach
+    void allowOriginalLibrary() {
+        when(operations.legacyWrite(any())).thenAnswer(invocation -> invocation.<Supplier<?>>getArgument(0).get());
+    }
 
     @Test
     void list_returnsPageInsideEnvelope() throws Exception {

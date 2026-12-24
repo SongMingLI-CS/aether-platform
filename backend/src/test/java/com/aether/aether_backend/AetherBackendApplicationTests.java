@@ -9,6 +9,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.http.MediaType;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import org.junit.jupiter.api.Test;
@@ -114,6 +115,62 @@ class AetherBackendApplicationTests {
                 .header("X-Library-Id", operations.capabilities().libraryId()).header("X-Library-Epoch", "1")
                 .header("X-Expected-Version", "0"))
                 .andExpect(status().isOk());
+    }
+
+    @Test
+    void legacyAdmissionHoldsTheIdentityLockUntilCommit() {
+        operations.legacyWrite(() -> {
+            // A second physical connection must not be able to advance the epoch.
+            try (var other = jdbcTemplate.getDataSource().getConnection();
+                 var statement = other.createStatement()) {
+                other.setAutoCommit(false);
+                try {
+                    org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                            statement.executeQuery("SELECT epoch FROM library_identity WHERE singleton=1 FOR UPDATE NOWAIT"))
+                            .isInstanceOfSatisfying(java.sql.SQLException.class,
+                                    error -> assertThat(error.getErrorCode()).isEqualTo(3572));
+                } finally {
+                    other.rollback();
+                }
+            } catch (java.sql.SQLException e) {
+                throw new IllegalStateException(e);
+            }
+            return null;
+        });
+    }
+
+    @Test
+    void afterRestoreLegacyClientsCanReadButCannotWriteEvenWithAnExpectedVersion() throws Exception {
+        var atom = service.create(new AtomCreateRequest("keep restored note", ContentType.TEXT));
+        var before = libraryHeaders();
+        String path = "/api/v1/atoms/" + atom.getId();
+        String content = "{\"contentText\":\"unsent change\",\"contentType\":\"TEXT\"}";
+        assertThat(jdbcTemplate.update("UPDATE library_identity SET epoch=2 WHERE singleton=1 AND epoch=1")).isOne();
+        try {
+            var after = libraryHeaders();
+            String revision = operations.capabilities().catalogueRevision();
+            mvc.perform(get(path)).andExpect(status().isOk());
+            mvc.perform(get("/api/v1/connections")).andExpect(status().isOk());
+            for (var request : java.util.List.of(
+                    post("/api/v1/atoms").content(content),
+                    patch(path).header("X-Expected-Version", "0").content(content),
+                    delete(path),
+                    post("/api/v1/connections").content("{\"sourceAtomId\":1,\"targetAtomId\":2}"),
+                    patch("/api/v1/connections/1").content("{\"status\":\"IGNORED\"}"))) {
+                mvc.perform(request.contentType(MediaType.APPLICATION_JSON))
+                        .andExpect(status().is(428)).andExpect(jsonPath("$.code").value(42801));
+            }
+            mvc.perform(patch(path).headers(before).header("X-Expected-Version", "0")
+                    .contentType(MediaType.APPLICATION_JSON).content(content))
+                    .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value(40901));
+            assertThat(operations.capabilities().catalogueRevision()).isEqualTo(revision);
+            assertThat(service.getById(atom.getId()).getContentText()).isEqualTo("keep restored note");
+            mvc.perform(patch(path).headers(after).header("X-Expected-Version", "0")
+                    .contentType(MediaType.APPLICATION_JSON).content(content))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.version").value(1));
+        } finally {
+            jdbcTemplate.update("UPDATE library_identity SET epoch=1 WHERE singleton=1 AND epoch=2");
+        }
     }
 
     @Test

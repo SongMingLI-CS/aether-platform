@@ -9,7 +9,7 @@ import com.aether.aether_backend.common.exception.ErrorCode;
 import com.aether.aether_backend.dto.OperationKey;
 import com.aether.aether_backend.service.OperationService;
 
-/** Old callers may omit both headers. A scope guard alone does not confer replay safety. */
+/** Unscoped reads remain available. Unscoped writes are limited to the original epoch. */
 final class LibraryRequest {
     private LibraryRequest() {}
 
@@ -18,9 +18,14 @@ final class LibraryRequest {
         return scope == null ? action.get() : operations.inLibrary(scope, action);
     }
 
+    static <T> T write(HttpHeaders headers, OperationService operations, Supplier<T> action) {
+        OperationKey.Scope scope = scope(headers);
+        return scope == null ? operations.legacyWrite(action) : operations.inLibrary(scope, action);
+    }
+
     static <T> T createConnection(HttpHeaders headers, OperationService operations, Supplier<T> action) {
         OperationKey.Scope scope = scope(headers);
-        return scope == null ? action.get() : operations.inLibraryForConnection(scope, action);
+        return scope == null ? operations.legacyWrite(action) : operations.inLibraryForConnection(scope, action);
     }
 
     private static OperationKey.Scope scope(HttpHeaders headers) {

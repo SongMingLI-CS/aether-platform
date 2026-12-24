@@ -14,7 +14,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import java.time.Instant;
 import java.util.List;
+import java.util.function.Supplier;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
@@ -50,6 +52,11 @@ class AtomControllerTest {
 
     @MockBean
     private com.aether.aether_backend.service.OperationService operations;
+
+    @BeforeEach
+    void allowOriginalLibrary() {
+        when(operations.legacyWrite(any())).thenAnswer(invocation -> invocation.<Supplier<?>>getArgument(0).get());
+    }
 
     @Test
     void incompleteIdempotencyHeadersNeverFallBackToLegacyCreation() throws Exception {

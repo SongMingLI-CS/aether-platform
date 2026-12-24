@@ -85,7 +85,7 @@ public class ConnectionController {
     @PatchMapping("/connections/{id}")
     public Result<ConnectionResponse> updateStatus(@PathVariable long id,
             @Valid @RequestBody ConnectionStatusUpdateRequest request, @RequestHeader HttpHeaders headers) {
-        return LibraryRequest.run(headers, operations, () -> Result.ok(service.updateStatus(id, request.status())));
+        return LibraryRequest.write(headers, operations, () -> Result.ok(service.updateStatus(id, request.status())));
     }
 
     @Operation(summary = "订阅连接发现事件（SSE）",

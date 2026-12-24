@@ -15,6 +15,7 @@ public enum ErrorCode {
     OPERATION_GONE(41001, 410, "操作已完成，原子已删除"),
     STALE_VERSION(41200, 412, "笔记已更新，未执行本次操作，请核对最新内容"),
     VERSION_REQUIRED(42800, 428, "请提供读取笔记时的版本"),
+    LIBRARY_SCOPE_REQUIRED(42801, 428, "知识库已恢复，请升级客户端并核对当前知识库后再写入"),
     INTERNAL_ERROR(50000, 500, "系统内部错误");
 
     private final int code;

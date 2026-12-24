@@ -131,6 +131,19 @@ public class OperationService {
         return action.get();
     }
 
+    // Older clients cannot prove which copy of the library they edited.
+    // Keep the shared lock until the mutation commits, including manual connections.
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public <T> T legacyWrite(Supplier<T> action) {
+        var rows = jdbc.queryForList("""
+                SELECT singleton FROM library_identity WHERE singleton = 1 AND epoch = 1 FOR SHARE
+                """, Integer.class);
+        if (rows.isEmpty()) {
+            throw new BusinessException(ErrorCode.LIBRARY_SCOPE_REQUIRED);
+        }
+        return action.get();
+    }
+
     // Pair creation takes current reads. Use READ COMMITTED at the outer
     // boundary to avoid locking empty ranges for unrelated pairs in InnoDB.
     @Transactional(isolation = Isolation.READ_COMMITTED)
