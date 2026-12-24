@@ -114,6 +114,44 @@ class HybridSearchServiceTest {
         assertThat(result.get(0).atom().id()).isEqualTo(1L);
     }
 
+    @Test
+    void latinBigramCoincidenceDoesNotDoubleVoteAgainstTheRelevantVector() {
+        String q = "How do birds migrate in autumn?";
+        when(embeddingClient.embed(q)).thenReturn(new float[]{1f, 0f});
+        when(vectorStore.search(any(), eq(4))).thenReturn(List.of(
+                new ScoredAtom(1L, 0.92, 0L), new ScoredAtom(2L, 0.23, 0L)));
+        when(atomRepository.fullTextSearchIds(q, 4)).thenReturn(List.<Object[]>of(new Object[]{2L, 0.6}));
+        when(atomRepository.findAllById(any())).thenReturn(List.of(
+                atom(1L, "候鸟为什么南飞"), atom(2L, "工业设计 · drawing-index")));
+
+        var result = service.search(q, 4);
+        assertThat(result).extracting(hit -> hit.atom().id()).containsExactly(1L, 2L);
+        assertThat(result.getLast().score()).isEqualTo(1.0 / 62);
+    }
+
+    @Test
+    void literalTermsAndMixedScriptMatchesStillEarnBothVotes() {
+        for (String query : List.of("Reliable QUEUE workers", "异步队列 worker", "队列", "AI")) {
+            when(embeddingClient.embed(query)).thenReturn(new float[]{1f, 0f});
+            when(vectorStore.search(any(), eq(3))).thenReturn(List.of(
+                    new ScoredAtom(1L, 0.91, 0L), new ScoredAtom(2L, 0.89, 0L)));
+            when(atomRepository.fullTextSearchIds(query, 3)).thenReturn(List.<Object[]>of(new Object[]{2L, 0.8}));
+            when(atomRepository.findAllById(any())).thenReturn(List.of(
+                    atom(1L, "消息系统"), atom(2L, "异步队列 / queue / AI")));
+            var result = service.search(query, 3);
+            assertThat(result.getFirst().atom().id()).isEqualTo(2L);
+            assertThat(result.getFirst().score()).isGreaterThan(1.0 / 61);
+        }
+    }
+
+    @Test
+    void textOnlyCandidatesRemainSearchableWithoutAnEntireWord() {
+        when(embeddingClient.embed("preparation")).thenThrow(new IllegalStateException("offline"));
+        when(atomRepository.fullTextSearchIds("preparation", 5)).thenReturn(List.<Object[]>of(new Object[]{4L, 1.0}));
+        when(atomRepository.findAllById(any())).thenReturn(List.of(atom(4L, "prepare")));
+        assertThat(service.search("preparation", 5)).extracting(hit -> hit.atom().id()).containsExactly(4L);
+    }
+
     private static KnowledgeAtom atom(long id, String contentText) {
         KnowledgeAtom atom = new KnowledgeAtom.Builder(contentText, ContentType.TEXT).build();
         atom.setId(id);

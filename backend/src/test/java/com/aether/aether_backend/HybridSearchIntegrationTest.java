@@ -98,6 +98,24 @@ class HybridSearchIntegrationTest {
     }
 
     @Test
+    void incidentalLatinNgramInAnIdentifierDoesNotOverruleTheTopVector() {
+        String query = "Why do flocks of birds migrate in autumn?";
+        var expected = atomRepository.saveAndFlush(new KnowledgeAtom.Builder(
+                "每年秋天的候鸟迁徙", ContentType.TEXT).build());
+        var noise = atomRepository.saveAndFlush(new KnowledgeAtom.Builder(
+                "设备检验记录 fallbackmode", ContentType.TEXT).build());
+        atomRepository.saveAndFlush(new KnowledgeAtom.Builder("陶瓷器的烧制", ContentType.TEXT).build());
+
+        // Index controlled vectors, but use the production MySQL ngram parser.
+        vectorStore.upsert(expected.getId(), 0L, embeddingClient.embed(query));
+        vectorStore.upsert(noise.getId(), 0L, embeddingClient.embed(query + " " + noise.getContentText()));
+        assertThat(atomRepository.fullTextSearchIds(query, 10))
+                .extracting(row -> ((Number) row[0]).longValue()).contains(noise.getId());
+        var results = hybridSearchService.search(query, 10);
+        assertThat(results).extracting(hit -> hit.atom().id()).containsExactly(expected.getId(), noise.getId());
+    }
+
+    @Test
     void hybridSearch_ranksRelevantAtomFirst() {
         KnowledgeAtom redis = atomRepository.saveAndFlush(new KnowledgeAtom.Builder(
                 "Redis 缓存穿透与缓存雪崩的解决方案", ContentType.TEXT).build());

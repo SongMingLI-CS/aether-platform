@@ -3,9 +3,11 @@ package com.aether.aether_backend.service;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.stream.Stream;
+import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -33,6 +35,7 @@ import com.aether.aether_backend.service.vectorstore.VectorStore;
 @Service
 public class HybridSearchService {
 
+    private static final Pattern LATIN_TERM = Pattern.compile("[a-z0-9]{3,}");
     private static final double RRF_K = 60.0;
     private static final int DEFAULT_LIMIT = 20;
     private static final int MAX_LIMIT = 50;
@@ -92,7 +95,7 @@ public class HybridSearchService {
         // RRF merge (rank 1 contributes 1/(k+1), rank 2 contributes 1/(k+2), ...).
         Map<Long, Double> fused = new LinkedHashMap<>();
         addRrf(fused, vectorRank);
-        addRrf(fused, textRank);
+        addRrf(fused, independentTextVotes(q, textRank, fused, byId));
 
         List<Long> ordered = fused.entrySet().stream()
                 .sorted(Map.Entry.<Long, Double>comparingByValue().reversed())
@@ -113,6 +116,28 @@ public class HybridSearchService {
             }
         }
         return new SearchResult(result, textOnly);
+    }
+
+    /**
+     * The MySQL ngram parser can rank an unrelated identifier first for a
+     * single shared pair of letters. When that document already has a vector
+     * vote, require a longer literal fragment before awarding it a second
+     * vote. Never suppress text-only candidates, CJK matches or short queries.
+     */
+    private static List<Long> independentTextVotes(String query, List<Long> textRank,
+                                                   Map<Long, Double> vectorVotes,
+                                                   Map<Long, KnowledgeAtom> atoms) {
+        if (vectorVotes.isEmpty() || textRank.isEmpty() || query.chars().anyMatch(ch -> ch > 127)) {
+            return textRank;
+        }
+        List<String> terms = LATIN_TERM.matcher(query.toLowerCase(Locale.ROOT))
+                .results().map(match -> match.group()).distinct().toList();
+        if (terms.isEmpty()) return textRank;
+        return textRank.stream().filter(id -> {
+            if (!vectorVotes.containsKey(id)) return true;
+            String content = atoms.get(id).getContentText().toLowerCase(Locale.ROOT);
+            return terms.stream().anyMatch(content::contains);
+        }).toList();
     }
 
     private void addRrf(Map<Long, Double> fused, List<Long> rankedIds) {
