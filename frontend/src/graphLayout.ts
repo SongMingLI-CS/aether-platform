@@ -30,6 +30,68 @@ export function labelPlacement(
   }
 }
 
+type Point = { x: number; y: number }
+
+// Use a small screen-space occupancy grid, independent of graph zoom or device
+// pixel ratio. Reuse it between frames instead of comparing every pair of notes.
+export function labelFrame(viewport: { width: number; height: number }) {
+  const { width, height } = viewport
+  const cell = Math.max(3, Math.ceil(Math.max(width, height) / 1024))
+  const cols = Math.ceil(width / cell)
+  const rows = Math.ceil(height / cell)
+  const used = new Uint8Array(cols * rows)
+
+  function occupy(left: number, top: number, right: number, bottom: number, force = false) {
+    const x0 = Math.max(0, Math.floor(left / cell))
+    const x1 = Math.min(cols, Math.ceil(right / cell))
+    const y0 = Math.max(0, Math.floor(top / cell))
+    const y1 = Math.min(rows, Math.ceil(bottom / cell))
+    if (x0 >= x1 || y0 >= y1) return false
+    if (!force) {
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) if (used[y * cols + x]) return false
+      }
+    }
+    for (let y = y0; y < y1; y++) used.fill(1, y * cols + x0, y * cols + x1)
+    return true
+  }
+
+  function reserveNode({ x, y }: Point, r: number) {
+    occupy(x - r, y - r, x + r, y + r, true)
+  }
+
+  function place(p: Point, scale: number, radius: number, textWidth: number, priority = false) {
+    const preferred = labelPlacement(p, viewport, scale, radius, textWidth)
+    const half = Math.min(textWidth, preferred.maxWidth) * scale / 2
+    const center = p.x + preferred.dx * scale
+    const gap = radius + 5
+    const below = p.y + gap
+    const above = p.y - gap - 12
+
+    function tryPosition(x: number, y: number, force = false) {
+      if (x - half < 3 || x + half > width - 3 || y < 2 || y + 12 > height - 2) return
+      if (occupy(x - half - 1, y - 1, x + half + 1, y + 13, force)) {
+        return { dx: (x - p.x) / scale, dy: (y - p.y) / scale, maxWidth: preferred.maxWidth }
+      }
+    }
+
+    // Prefer a nearby alternative over shrinking the type. Hover or a search
+    // selection must still reveal the title when there is no free space.
+    const left = Math.max(8 + half, p.x - half)
+    const right = Math.min(width - 8 - half, p.x + half)
+    // When two dots are side by side, leaving the space above them open
+    // lets the dot nearest the edge keep a title even on a narrow phone.
+    return tryPosition(center, below)
+      ?? tryPosition(p.x + gap + half, p.y - 6) ?? tryPosition(p.x - gap - half, p.y - 6)
+      ?? tryPosition(center, above)
+      ?? tryPosition(left, below) ?? tryPosition(right, below)
+      ?? tryPosition(left, above) ?? tryPosition(right, above)
+      ?? tryPosition(center, above - 8) ?? tryPosition(center, below + 8)
+      ?? (priority ? tryPosition(center, preferred.dy > 0 ? below : above, true) : undefined)
+  }
+  return { reset: () => used.fill(0), reserveNode, place }
+}
+
 export function matchingNotes<T extends { id: number; contentText: string }>(
   notes: T[], query: string, connecting: boolean, sourceId?: number,
 ): T[] {

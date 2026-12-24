@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { graphTitle, labelPlacement, matchingNotes, shortLabel, tooltip } from '../src/graphLayout.ts'
+import { graphTitle, labelFrame, labelPlacement, matchingNotes, shortLabel, tooltip } from '../src/graphLayout.ts'
 
 test('two endpoints can be distinguished by note number even after ten text matches', () => {
   const notes = Array.from({ length: 15 }, (_, i) => ({ id: i + 1, contentText: 'Matrix #15' }))
@@ -43,4 +43,65 @@ test('graph titles use a short first line without running into the next paragrap
   assert.equal(graphTitle('甲🐾乙丙', 3), '甲🐾乙…')
   assert.equal(graphTitle('#15 号笔记\n第一段', 12), '#15 号笔记')
   assert.equal(graphTitle(' \n  ', 10), '')
+})
+
+// Canvas coordinates in draw order from narrow screens, including a shorter landscape canvas.
+const smallGraphs = [
+  [366, 410, [[107, 169, 7, 85], [68, 176, 7, 85], [95, 210, 8, 108],
+    [98, 254, 7, 86], [98, 295, 5, 63], [299, 294, 4, 104]]],
+  [364, 460, [[299.6, 292.9, 4, 98], [100, 293.9, 5.4, 60], [108.1, 168.6, 6.8, 82],
+    [98.2, 253.6, 6.8, 82], [68.4, 175.6, 6.8, 82], [94.7, 209.1, 8.2, 103.8]]],
+  [294, 238, [[230.5, 163.4, 4, 98], [88.5, 164.1, 5.4, 60], [94.3, 75, 6.8, 82],
+    [87.2, 135.4, 6.8, 82], [66, 80, 6.8, 82], [84.7, 103.8, 8.2, 103.8]]],
+]
+
+for (const [width, height, coords] of smallGraphs) {
+  test(`crowded titles in ${width}×${height} avoid nearby dots and other titles`, () => {
+    const view = { width, height }
+    const points = coords.map(([x, y, r, width]) => ({ x, y, r, width }))
+    for (const scale of [0.55, 1, 2.5, 8]) {
+      const frame = labelFrame(view)
+      for (const p of points) frame.reserveNode(p, p.r)
+      const rects = []
+      for (const p of points) {
+        const place = frame.place(p, scale, p.r, p.width / scale)
+        assert(place, 'the six sample notes fit on screen')
+        const left = p.x + place.dx * scale - p.width / 2, top = p.y + place.dy * scale
+        const right = left + p.width, bottom = top + 12
+        assert(left >= 3 && right <= view.width - 3 && top >= 2 && bottom <= view.height - 2)
+        for (const r of rects) assert(right <= r.left || left >= r.right || bottom <= r.top || top >= r.bottom)
+        for (const q of points) assert(right <= q.x - q.r || left >= q.x + q.r || bottom <= q.y - q.r || top >= q.y + q.r)
+        rects.push({ left, top, right, bottom })
+      }
+    }
+  })
+}
+
+test('a dense region can hide extra titles until the next frame, while focused titles stay visible', () => {
+  const frame = labelFrame({ width: 280, height: 240 })
+  const p = { x: 136, y: 121 }
+  frame.reserveNode(p, 9)
+  const first = frame.place(p, 1, 9, 99)
+  assert(first)
+  const placements = Array.from({ length: 12 }, () => frame.place(p, 1, 9, 99))
+  assert(placements.some(pos => !pos))
+  assert(frame.place(p, 1, 9, 99, true))
+  frame.reset()
+  frame.reserveNode(p, 9)
+  assert.deepEqual(frame.place(p, 1, 9, 99), first)
+})
+
+test('titles at opposite corners stay readable after panning and zooming', () => {
+  for (const scale of [0.55, 1, 2.5, 8]) {
+    const frame = labelFrame({ width: 276, height: 240 })
+    const corners = [{x: 0, y: 0}, {x: 276, y: 240}]
+    for (const p of corners) frame.reserveNode(p, 14)
+    for (const p of corners) {
+      const pos = frame.place(p, scale, 14, 520 / scale)
+      assert(pos)
+      const x = p.x + scale * pos.dx, y = p.y + scale * pos.dy
+      assert(x >= pos.maxWidth * scale / 2 - 0.01 && x + scale * pos.maxWidth / 2 <= 276.01)
+      assert(y >= 0 && y + 12 <= 240)
+    }
+  }
 })

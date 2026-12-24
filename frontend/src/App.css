@@ -757,18 +757,10 @@ kbd {
   .snackbar-close { min-width: 44px; min-height: 44px; }
 }
 
-/* ---------- View Transitions (tab switching) ---------- */
-::view-transition-old(root) {
-  animation: vt-out var(--speed) var(--ease);
-}
-::view-transition-new(root) {
-  animation: vt-in var(--speed) var(--ease);
-}
-@keyframes vt-out {
-  to { opacity: 0; transform: translateY(-4px); }
-}
-@keyframes vt-in {
-  from { opacity: 0; transform: translateY(4px); }
+/* Animate just the mounted panel. Whole-document snapshots can crash
+   WebKit while navigating a canvas or a recently dismissed dialog. */
+.app > .panel {
+  animation: fade-in var(--speed) var(--ease);
 }
 
 /* ---------- Command palette ---------- */

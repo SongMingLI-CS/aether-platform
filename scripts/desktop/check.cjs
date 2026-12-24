@@ -73,6 +73,32 @@ async function verify(file, phase, root, hosted, origin) {
       strict.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('aether.settings.v1'))?.themeMode), prev.theme)
       for (const row of initial) await checkNote(row.payload.contentText)
     }
+    if (phase === 'upgrade') {
+      // The lazy graph module must survive packaging. Never capture the live
+      // canvas with a document transition, even on clients supporting the API.
+      await page.evaluate(() => {
+        window.__graphTransitions = 0
+        const original = document.startViewTransition?.bind(document)
+        if (original) document.startViewTransition = (...args) => {
+          window.__graphTransitions++
+          return original(...args)
+        }
+      })
+      const draft = '切换页面前的未提交草稿'
+      await box.fill(draft)
+      const tabs = page.getByRole('tab')
+      await tabs.nth(2).click()
+      await page.locator('.graph-view').waitFor()
+      await tabs.nth(1).click()
+      await page.locator('main > .panel:not(.graph-view) .toolbar select').waitFor()
+      strict.equal(await tabs.nth(1).getAttribute('aria-selected'), 'true')
+      await tabs.first().click()
+      await box.waitFor()
+      strict.equal(await box.inputValue(), draft)
+      strict.equal(await page.evaluate(() => window.__graphTransitions), 0)
+      strict.deepEqual(await outbox(page), initial)
+      console.log('ACCEPT graph navigation preserved the draft and pending operations')
+    }
     if (phase !== 'rollback') {
       const text = '待同步的合成笔记 · ' + phase
       await box.fill(text)

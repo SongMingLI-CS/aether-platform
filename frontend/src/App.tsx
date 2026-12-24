@@ -1,5 +1,4 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
-import { flushSync } from 'react-dom'
 import './App.css'
 import AtomsView from './components/AtomsView'
 import { useAtomComposer } from './components/useAtomComposer'
@@ -189,15 +188,8 @@ export default function App() {
   const themeToggleLabel = resolvedTheme === 'dark' ? t('app.theme.toLight') : t('app.theme.toDark')
 
   function switchTab(next: Tab, atomId?: number) {
-    const select = () => { setSelectedId(atomId); setTab(next) }
-    const doc = document as unknown as {
-      startViewTransition?: (cb: () => void) => unknown
-    }
-    if (typeof doc.startViewTransition === 'function') {
-      doc.startViewTransition(() => flushSync(select))
-    } else {
-      select()
-    }
+    setSelectedId(atomId)
+    setTab(next)
   }
 
   return (

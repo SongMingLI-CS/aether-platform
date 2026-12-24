@@ -1,4 +1,4 @@
-import { graphTitle, labelPlacement, matchingNotes, shortLabel as truncate, tooltip } from '../graphLayout'
+import { graphTitle, labelFrame, matchingNotes, shortLabel as truncate, tooltip } from '../graphLayout'
 import { useConnectionSelection } from './useConnectionSelection'
 import CatalogueRefresh from './CatalogueRefresh'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -369,6 +369,19 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
 
   const nodeRadius = (node: NodeDatum) => Math.max(4, Math.min(node.degree, 12) * 1.4 + 4)
 
+  const labels = useMemo(() => labelFrame(size), [size])
+
+  function beginFrame(_ctx: CanvasRenderingContext2D, scale: number) {
+    labels.reset()
+    const view = fgRef.current
+    if (!view || scale < 0.55) return
+    for (const dot of graphData.nodes as NodeDatum[]) {
+      if (dot.x == null || dot.y == null) continue
+      const position = view.graph2ScreenCoords(dot.x, dot.y)
+      labels.reserveNode(position, nodeRadius(dot) + (dot.id === selectedIdRef.current ? 3 : 0))
+    }
+  }
+
   function paintNode(node: NodeDatum, ctx: CanvasRenderingContext2D, globalScale: number) {
     const { x, y } = node
     if (x == null || y == null) return
@@ -387,7 +400,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
     ctx.stroke()
 
     // Hide labels when zoomed out to reduce clutter (always show the hovered node's).
-    if (zoomRef.current >= 0.55 || node.id === hoveredId) {
+    if (zoomRef.current >= 0.55 || node.id === hoveredId || node.id === selectedIdRef.current) {
       const fontSize = 12 / globalScale
       ctx.font = `500 ${fontSize}px system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif`
       ctx.textAlign = 'center'
@@ -397,15 +410,19 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
       const position = fgRef.current?.graph2ScreenCoords(x, y)
       if (position && position.x >= 0 && position.x <= size.width && position.y >= 0 && position.y <= size.height) {
         const label = size.width < 500 ? node.compactLabel : node.label
-        const { dx, dy, maxWidth } = labelPlacement(position, size, globalScale, nodeRadius(node), ctx.measureText(label).width)
-        // Knock out only the pixels around the glyphs so a link crossing a title stays legible.
-        ctx.save()
-        ctx.strokeStyle = palette.surface
-        ctx.lineWidth = 3 / globalScale
-        ctx.lineJoin = 'round'
-        ctx.strokeText(label, x + dx, y + dy, maxWidth)
-        ctx.fillText(label, x + dx, y + dy, maxWidth)
-        ctx.restore()
+        const focused = node.id === hoveredId || node.id === selectedIdRef.current
+        const placement = labels.place(position, globalScale, nodeRadius(node), ctx.measureText(label).width, focused)
+        if (placement) {
+          const { dx, dy, maxWidth } = placement
+          // Knock out only the pixels around the glyphs so a link crossing a title stays legible.
+          ctx.save()
+          ctx.strokeStyle = palette.surface
+          ctx.lineWidth = 3 / globalScale
+          ctx.lineJoin = 'round'
+          ctx.strokeText(label, x + dx, y + dy, maxWidth)
+          ctx.fillText(label, x + dx, y + dy, maxWidth)
+          ctx.restore()
+        }
       }
     }
 
@@ -720,6 +737,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
               nodeId="id"
               nodeLabel={(n: NodeDatum) => tooltip(n.atom.contentText)}
               nodeVal={(n: NodeDatum) => Math.min(n.degree, 12) + 1}
+              onRenderFramePre={beginFrame}
               nodeCanvasObject={paintNode}
               nodePointerAreaPaint={paintNodePointer}
               linkColor={linkColor}
