@@ -244,3 +244,12 @@ export function ExpandIcon(props: IconProps) {
     </Icon>
   )
 }
+
+export function CopyIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="8" y="8" width="12" height="13" rx="2" />
+      <path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2" />
+    </Icon>
+  )
+}

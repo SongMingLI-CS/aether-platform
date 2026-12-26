@@ -1,4 +1,6 @@
 import { formats, NoteDate, NoteText } from './NoteText'
+import Markdown from './Markdown'
+import { CopyNote } from './CopyNote'
 import NoteComposer from './NoteComposer'
 import { useConnectionSelection } from './useConnectionSelection'
 import CatalogueRefresh from './CatalogueRefresh'
@@ -56,6 +58,9 @@ export default function AtomsView({ readOnly, composer, selectedId, onOpen, onBa
   const pageSnapshot = useRef<string | undefined>(undefined)
   const [hasMore, setHasMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [sourceId, setSourceId] = useState<number | null>(null)
+  const current = !loading && !error && detailId !== undefined && detailId === atoms[0]?.id ? atoms[0] : null
+  const showSource = current != null && sourceId === current.id
   const [reloadKey, setReloadKey] = useState(0)
 
   const composerRef = useRef<HTMLTextAreaElement>(null)
@@ -71,6 +76,7 @@ export default function AtomsView({ readOnly, composer, selectedId, onOpen, onBa
 
   useLayoutEffect(() => {
     if (selectedId !== undefined) {
+      setSourceId(null)
       backRef.current?.focus({ preventScroll: true })
     } else if (lastSelection.current !== undefined) {
       returnId.current = previousList.current?.id ?? lastSelection.current
@@ -446,6 +452,17 @@ export default function AtomsView({ readOnly, composer, selectedId, onOpen, onBa
             <option value="IMAGE_URL">{t(formats.IMAGE_URL)}</option>
           </select>
         </>}
+        {current && <div className="reader-tools">
+          {current.contentType === 'MARKDOWN' && (
+            <button type="button" className="btn ghost source-toggle" onClick={() => {
+              setSourceId(showSource ? null : current.id)
+              if (parentRef.current) parentRef.current.scrollTop = 0
+            }}>
+              {t(showSource ? 'atoms.preview' : 'atoms.source')}
+            </button>
+          )}
+          <CopyNote key={current.id + '-' + current.version} text={current.contentText} />
+        </div>}
         <CatalogueRefresh compact reload={() => setReloadKey(k => k + 1)} />
       </div>
 
@@ -506,6 +523,13 @@ export default function AtomsView({ readOnly, composer, selectedId, onOpen, onBa
             <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative', width: '100%' }}>
               {virtualRows.map((vi: { index: number; start: number }) => {
                 const atom = atoms[vi.index]
+                const metadata = (
+                  <span className="meta">
+                    <span className="meta-item"><NoteDate value={atom.updatedAt} language={settings.language} /></span>
+                    <span className="meta-item">{t(formats[atom.contentType])}</span>
+                    {atom.id < 0 && <span className="badge pending">{t('atoms.localOnly')}</span>}
+                  </span>
+                )
                 return (
                   <div
                     key={atom.id}
@@ -530,29 +554,34 @@ export default function AtomsView({ readOnly, composer, selectedId, onOpen, onBa
                     >
                       <div className="atom-main">
                         {detailId === undefined && <span className="file-icon"><NoteIcon size={19} /></span>}
-                        <button
-                          type="button"
-                          className="atom-body"
-                          disabled={detailId !== undefined && atom.id < 0}
-                          onClick={() => {
-                            if (detailId !== undefined) {
-                              if (window.getSelection()?.isCollapsed !== false) toggleExpand(atom.id)
-                              return
-                            }
-                            openNote(atom.id, atom.id)
-                          }}
-                          title={detailId === undefined ? t('atoms.readNote')
-                            : expandedId === atom.id ? t('atoms.collapseConnections') : t('atoms.viewConnections')}
-                        >
-                          <span className="atom-content">
-                            <NoteText text={atom.contentText} query={detailId === undefined ? debouncedKeyword : ''} />
-                          </span>
-                          <span className="meta">
-                            <span className="meta-item"><NoteDate value={atom.updatedAt} language={settings.language} /></span>
-                            <span className="meta-item">{t(formats[atom.contentType])}</span>
-                            {atom.id < 0 && <span className="badge pending">{t('atoms.localOnly')}</span>}
-                          </span>
-                        </button>
+                        {detailId !== undefined && atom.contentType === 'MARKDOWN' ? (
+                          <article className="atom-body">
+                            <div className={showSource ? 'atom-content raw-source' : 'atom-content'}>
+                              {showSource ? atom.contentText : <Markdown text={atom.contentText} />}
+                            </div>
+                            {metadata}
+                          </article>
+                        ) : (
+                          <button
+                            type="button"
+                            className="atom-body"
+                            disabled={detailId !== undefined && atom.id < 0}
+                            onClick={() => {
+                              if (detailId !== undefined) {
+                                if (window.getSelection()?.isCollapsed !== false) toggleExpand(atom.id)
+                                return
+                              }
+                              openNote(atom.id, atom.id)
+                            }}
+                            title={detailId === undefined ? t('atoms.readNote')
+                              : expandedId === atom.id ? t('atoms.collapseConnections') : t('atoms.viewConnections')}
+                          >
+                            <span className="atom-content">
+                              <NoteText text={atom.contentText} query={detailId === undefined ? debouncedKeyword : ''} />
+                            </span>
+                            {metadata}
+                          </button>
+                        )}
                         {atom.id > 0 && <div className="atom-actions">
                           {selectedId === undefined && <button type="button" className="btn ghost link-atom"
                             disabled={readOnly || linking.busy || linking.sourceId === atom.id}

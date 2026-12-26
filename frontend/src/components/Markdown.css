@@ -1,0 +1,54 @@
+.markdown, .reading .markdown {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.85;
+  font-size: 17px;
+  color: var(--text);
+  user-select: text;
+  -webkit-user-select: text;
+}
+.markdown > * { margin: 0 0 .9em; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown :is(h2, h3, h4) { line-height: 1.45; font-weight: 650; text-wrap: pretty; }
+.markdown :is(h2, h3, h4):not(:first-child) { margin-top: 1.4em; }
+.markdown h2 { font-size: clamp(22px, 3vw, 29px); letter-spacing: -.02em; }
+.markdown h3 { font-size: 1.22em; }
+.markdown h4 { font-size: 1.08em; }
+.markdown :is(ol, ul) { padding-left: 1.6em; }
+.markdown li::marker { color: var(--accent); }
+.markdown blockquote { padding-left: 1em; border-left: 3px solid var(--accent); color: var(--text-muted); }
+.markdown pre, .markdown code { background: var(--bg-inset); border-radius: 5px; }
+.markdown code { padding: .12em .3em; font: .9em/1.65 var(--font-mono); }
+.markdown pre { padding: 14px; white-space: pre-wrap; tab-size: 4; }
+.markdown pre code { padding: 0; }
+.reading .atom-content .markdown strong { font-size: inherit; line-height: inherit; color: inherit; }
+.reading .atom-content:has(.markdown) { white-space: normal; }
+.reading .atom-content.raw-source { font: 15px/1.85 var(--font-mono); white-space: pre-wrap; }
+.reading .atom-item { padding-block: 8px; }
+.reading .atom-item, .reading .atom-item .atom-main { max-width: 76ch; margin-inline: auto; }
+.reading .atom-item .atom-main { gap: 6px; }
+.reader-tools, .writing-tabs { display: flex; align-items: center; gap: 4px; }
+.reader-tools { margin-left: auto; }
+.reader-tools .btn.square { width: 44px; padding-inline: 0; }
+.reader-tools .btn, .writing-tabs .btn { font-size: 14px; min-height: 38px; padding-inline: 12px; }
+.writing-tabs .btn[aria-pressed=true] { background: var(--accent-soft); color: var(--accent-strong); }
+.writing-sheet .markdown { padding-block: 20px; flex: 1 0 96px; overflow: auto; min-height: 96px; }
+.writing-sheet textarea[hidden] { display: none; }
+.writing-dialog .writing-sheet:has(.markdown) { min-height: 160px; }
+.reading .notes-tools:has(.reader-tools) { gap: 6px; }
+@media (max-width: 900px), (pointer: coarse) {
+  .reader-tools .btn, .writing-tabs .btn { min-height: 44px; min-width: 44px; padding-inline: 8px; }
+  .writing-sheet .markdown { padding-block: 12px; }
+}
+@media (max-width: 600px) {
+  .reading .notes-tools .selected-atom { padding-inline: 4px; gap: 2px; }
+  .reading .notes-tools:has(.reader-tools) .selected-atom span { display: none; }
+  .writing-dialog:has(.writing-tabs) h2 {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+}
+.manual-copy textarea { width: 100%; margin-block: 12px; resize: vertical; }

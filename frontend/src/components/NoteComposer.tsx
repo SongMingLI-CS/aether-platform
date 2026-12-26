@@ -6,6 +6,7 @@ import type { ContentType } from '../types'
 import { ExpandIcon, PlusIcon, XIcon } from './Icons'
 import { formats } from './NoteText'
 import type { AtomComposer } from './useAtomComposer'
+import Markdown from './Markdown'
 import './NoteComposer.css'
 
 type Selection = Pick<HTMLTextAreaElement, 'selectionStart' | 'selectionEnd' | 'selectionDirection' | 'scrollTop'>
@@ -22,12 +23,15 @@ export default function NoteComposer({ composer, editorRef, onCreated }: {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const selection = useRef<Selection | null>(null)
   const [focused, setFocused] = useState(false)
+  const [preview, setPreview] = useState(false)
+  const showPreview = preview && focused && newType === 'MARKDOWN' && !!newText.trim()
 
   function switchMode(expand: boolean) {
     const editor = editorRef.current
     if (!editor) return
     const { selectionStart, selectionEnd, selectionDirection, scrollTop } = editor
     selection.current = { selectionStart, selectionEnd, selectionDirection, scrollTop }
+    setPreview(false)
     setFocused(expand)
   }
 
@@ -75,6 +79,7 @@ export default function NoteComposer({ composer, editorRef, onCreated }: {
     <form className={focused ? 'composer writing-sheet' : 'card composer'} onSubmit={handleCreate}>
       <textarea
         ref={editorRef}
+        hidden={showPreview}
         rows={Math.min(6, newText.split('\n', 6).length)}
         placeholder={t(newType === 'IMAGE_URL' ? 'atoms.imagePlaceholder' : 'atoms.composer.placeholder')}
         onKeyDown={e => {
@@ -88,6 +93,7 @@ export default function NoteComposer({ composer, editorRef, onCreated }: {
         aria-invalid={newText.length > 10000}
         onChange={(e) => composer.editText(e.target.value)}
       />
+      {showPreview && <Markdown text={newText} />}
       {!focused && (
         <button type="button" className="icon-btn expand-editor" onClick={() => switchMode(true)}
           aria-haspopup="dialog" aria-label={t('atoms.focus')} title={t('atoms.focus')}>
@@ -96,7 +102,7 @@ export default function NoteComposer({ composer, editorRef, onCreated }: {
       )}
       <div className="form-actions">
         <select aria-label={t('atoms.composer.format')} value={newType}
-          onChange={e => composer.editType(e.target.value as ContentType)}>
+          onChange={e => { setPreview(false); composer.editType(e.target.value as ContentType) }}>
           <option value="TEXT">{t(formats.TEXT)}</option>
           <option value="MARKDOWN">{t(formats.MARKDOWN)}</option>
           <option value="IMAGE_URL">{t(formats.IMAGE_URL)}</option>
@@ -129,6 +135,14 @@ export default function NoteComposer({ composer, editorRef, onCreated }: {
       onCancel={event => { event.preventDefault(); switchMode(false) }}>
       <header>
         <h2 id="writing-title">{t('atoms.focus')}</h2>
+        {newType === 'MARKDOWN' && <div className="writing-tabs" role="group" aria-label="Markdown">
+          <button className="btn ghost" type="button" aria-pressed={!showPreview} onClick={() => {
+            setPreview(false)
+            requestAnimationFrame(() => editorRef.current?.focus())
+          }}>{t('atoms.write')}</button>
+          <button className="btn ghost" type="button" aria-pressed={showPreview} disabled={!newText.trim()}
+            onClick={() => setPreview(true)}>{t('atoms.preview')}</button>
+        </div>}
         <button className="btn" type="button" onClick={() => switchMode(false)}>
           <XIcon size={16} />{t('atoms.collapse')}
         </button>

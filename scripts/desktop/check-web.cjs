@@ -465,6 +465,11 @@ async function testWorkspace(browser, assets, language, width, height) {
     assert.equal(await editor.count(), 1)
     assert((await editor.boundingBox()).height > height / 2)
     await dialog.locator('select').selectOption('MARKDOWN')
+    await editor.fill('# Draft\n\n- test')
+    await dialog.locator('.writing-tabs button').last().click()
+    assert.equal(await dialog.locator('.markdown h2').innerText(), 'Draft')
+    await dialog.locator('.writing-tabs button').first().click()
+    assert.equal(await editor.inputValue(), '# Draft\n\n- test')
     await editor.fill(draft.repeat(30))
     await editor.evaluate(el => el.setSelectionRange(55, 66))
     await editor.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, isComposing: true })
@@ -526,6 +531,50 @@ async function testWorkspace(browser, assets, language, width, height) {
   }
 }
 
+async function testMarkdown(browser, assets) {
+  const errors = []
+  const text = [
+    '# Field notes', '', 'One **highlight** and `a < b`.', '',
+    '- first', '- second', '> quoted text', '```js', '<code>plain</code>', '```',
+    '<img src="/unexpected">', '![photo](/unexpected)', '[link](https://example.invalid)',
+  ].join('\n')
+  const catalogue = { revision: '1', rows: [{ ...notes[0], id: 64, contentType: 'MARKDOWN', contentText: text }] }
+  const site = await serve(assets, errors, 'unused', 0, catalogue)
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true })
+  try {
+    page.on('pageerror', e => errors.push(e.message))
+    await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async () => { throw Error('not available') } },
+    }))
+    await page.goto(site.origin)
+    await page.locator('.atom-body').first().click()
+    const body = page.locator('.reading .atom-content')
+    await body.waitFor()
+    assert.equal(await body.locator('h2').count(), 1, 'markdown title in reading view')
+    assert.equal(await body.locator('strong').innerText(), 'highlight')
+    assert.deepEqual(await body.locator('li').allInnerTexts(), ['first', 'second'])
+    assert.equal(await body.locator('blockquote').innerText(), 'quoted text')
+    assert.equal(await body.locator('pre code').textContent(), '<code>plain</code>')
+    assert.equal(await body.locator('img, a, script, iframe').count(), 0)
+    await page.locator('.source-toggle').click()
+    assert.equal(await body.textContent(), text)
+    await page.locator('.source-toggle').click()
+    assert.equal(await body.locator('h2').innerText(), 'Field notes')
+    assert.equal(await page.locator('.reading .virtual-list').evaluate(el => el.scrollWidth - el.clientWidth), 0)
+    await page.locator('.reader-tools .square').click()
+    assert.equal(await page.locator('dialog.manual-copy textarea').inputValue(), text)
+    await page.keyboard.press('Escape')
+    assert(!site.requests.some(path => path.includes('unexpected')))
+    await page.locator('.selected-atom').click()
+    await page.locator('.notes:not(.reading) .atom-content').waitFor()
+    assert.equal(await page.locator('.atom-content').count(), 1)
+    assert.deepEqual(errors, [])
+    console.log('PASS local Markdown, original text and no external media')
+  } finally {
+    try { await page.close() } finally { await site.close() }
+  }
+}
+
 // Keep the first page and total unchanged. A new server revision is enough to
 // invalidate a later page even when the visible rows on page one are identical.
 async function testReadingPosition(browser, assets) {
@@ -556,7 +605,7 @@ async function testReadingPosition(browser, assets) {
     await page.keyboard.press('Control+k')
     assert.equal(await page.locator('.palette[open]').count(), 0)
     await page.keyboard.press('Escape')
-    await page.locator('dialog.settings').waitFor({ state: 'hidden' })
+    await page.locator('dialog[aria-labelledby="preferences-title"]').waitFor({ state: 'hidden' })
     assert(await settings.evaluate(e => document.activeElement === e))
     const list = page.locator('.virtual-list')
     const end = async () => {
@@ -605,6 +654,7 @@ async function main() {
       await testWorkspace(browser, assets, language, 1280, 720)
       await testWorkspace(browser, assets, language, 390, 844)
     }
+    await testMarkdown(browser, assets)
     await testReadingPosition(browser, assets)
     await testGraphRecovery(browser, assets, true)
     await testGraphRecovery(browser, assets, false)
