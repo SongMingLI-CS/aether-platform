@@ -106,3 +106,36 @@ export function matchingNotes<T extends { id: number; contentText: string }>(
   }
   return matches
 }
+
+// A tall chain often occupies a narrow strip in a landscape canvas. Apply one
+// rigid quarter turn at initial layout only. Preserve all distances, velocities,
+// manual choices and fixed positions. The orientation stays stable while moving.
+type MovablePoint = { x?: number; y?: number; vx?: number; vy?: number; fx?: number | null; fy?: number | null }
+
+export function orientGraph(nodes: MovablePoint[], viewport: { width: number; height: number }) {
+  const { width, height } = viewport
+  if (nodes.length < 2 || nodes.length > 80 || Math.min(width, height) < 1) return
+  let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity
+  for (const node of nodes) {
+    const { x, y } = node
+    if (x == null || y == null || !Number.isFinite(x) || !Number.isFinite(y) ||
+      node.fx != null || node.fy != null) return
+    left = Math.min(left, x)
+    right = Math.max(right, x)
+    top = Math.min(top, y)
+    bottom = Math.max(bottom, y)
+  }
+  const spanX = right - left
+  const spanY = bottom - top
+  const fitsBetter = (width > height * 1.2 && spanY > spanX * 1.25) ||
+    (height > width * 1.2 && spanX > spanY * 1.25)
+  if (!fitsBetter) return
+  for (const node of nodes) {
+    const x = node.x
+    const vx = node.vx
+    node.x = -node.y!
+    node.y = x
+    node.vx = -(node.vy ?? 0)
+    node.vy = vx ?? 0
+  }
+}

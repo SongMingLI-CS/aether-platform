@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { graphTitle, labelFrame, labelPlacement, matchingNotes, shortLabel, tooltip } from '../src/graphLayout.ts'
+import { graphTitle, labelFrame, labelPlacement, matchingNotes, orientGraph, shortLabel, tooltip } from '../src/graphLayout.ts'
 
 test('two endpoints can be distinguished by note number even after ten text matches', () => {
   const notes = Array.from({ length: 15 }, (_, i) => ({ id: i + 1, contentText: 'Matrix #15' }))
@@ -104,4 +104,32 @@ test('titles at opposite corners stay readable after panning and zooming', () =>
       assert(y >= 0 && y + 12 <= 240)
     }
   }
+})
+
+test('a small graph uses the long side of the viewport without stretching its edges', () => {
+  const nodes = [{ x: -2, y: 3, vx: 1, vy: 2 }, { x: 4, y: 47, vx: -3, vy: -4 }]
+  const distance = () => Math.hypot(nodes[0].x - nodes[1].x, nodes[0].y - nodes[1].y)
+  const before = distance()
+  orientGraph(nodes, { width: 840, height: 360 })
+  assert.deepEqual(nodes[0], { x: -3, y: -2, vx: -2, vy: 1 })
+  assert.equal(distance(), before)
+  const aligned = structuredClone(nodes)
+  orientGraph(nodes, { width: 840, height: 360 })
+  assert.deepEqual(nodes, aligned)
+  orientGraph(nodes, { width: 320, height: 560 })
+  assert(Math.abs(nodes[0].y - nodes[1].y) > Math.abs(nodes[0].x - nodes[1].x))
+  assert.equal(distance(), before)
+})
+
+test('keep anchored, incomplete and square layouts in their original orientation', () => {
+  for (const extra of [{ x: 9, y: 300, fx: 9 }, { y: 300 }, { x: 4, y: 300, fy: 300 }]) {
+    const nodes = [{ x: 1, y: 1 }, extra]
+    const original = structuredClone(nodes)
+    orientGraph(nodes, { width: 900, height: 220 })
+    assert.deepEqual(nodes, original)
+  }
+  const nodes = [{ x: 2, y: 4 }, { x: 4, y: 100 }]
+  const before = structuredClone(nodes)
+  orientGraph(nodes, { width: 500, height: 500 })
+  assert.deepEqual(nodes, before)
 })
