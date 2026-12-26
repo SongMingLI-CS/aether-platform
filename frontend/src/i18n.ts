@@ -30,6 +30,7 @@ const zh = {
   'app.tab.connections': '连接发现',
   'app.tab.graph': '知识图谱',
 
+  'atoms.focus': '专注写作',
   'atoms.composer.title': '新建笔记',
   'atoms.composer.placeholder': '记下一个想法，或粘贴一段文字…',
   'atoms.composer.submit': '保存笔记',
@@ -223,6 +224,7 @@ const en: Record<keyof typeof zh, string> = {
   'app.tab.connections': 'Connections',
   'app.tab.graph': 'Knowledge Graph',
 
+  'atoms.focus': 'Focus writing',
   'atoms.composer.title': 'New note',
   'atoms.composer.placeholder': 'Capture an idea or paste some text…',
   'atoms.composer.submit': 'Save note',

@@ -205,6 +205,7 @@ export default function App() {
   useEffect(() => {
     if (!window.aether?.onMenu) return
     return window.aether.onMenu((action) => {
+      if (document.querySelector('dialog[open]')) return
       if (action === 'open-settings') setSettingsOpen(true)
       else if (action === 'toggle-theme') toggleTheme()
       else if (action === 'open-shortcuts') setShortcutsOpen(true)

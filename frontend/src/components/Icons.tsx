@@ -236,3 +236,11 @@ export function KeyboardIcon(props: IconProps) {
     <path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8" />
   </Icon>
 }
+
+export function ExpandIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M14 4h6v6m0-6-7 7M10 20H4v-6m0 6 7-7" />
+    </Icon>
+  )
+}

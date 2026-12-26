@@ -1,9 +1,9 @@
 import { formats, NoteDate, NoteText } from './NoteText'
-import { isMacPlatform } from '../platform'
+import NoteComposer from './NoteComposer'
 import { useConnectionSelection } from './useConnectionSelection'
 import CatalogueRefresh from './CatalogueRefresh'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { DragEvent as ReactDragEvent, FormEvent } from 'react'
+import type { DragEvent as ReactDragEvent } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import type { AtomComposer } from './useAtomComposer'
 import { deleteAtom, listAtomConnections, listAtoms, ListChanged, selectedAtom } from '../api'
@@ -18,7 +18,6 @@ import {
   ChevronRightIcon,
   NoteIcon,
   LinkIcon,
-  PlusIcon,
   SearchIcon,
   TrashIcon,
   XIcon,
@@ -41,8 +40,6 @@ export default function AtomsView({ readOnly, composer, selectedId, onOpen, onBa
   onBack: () => void
 }) {
   const { t, settings } = useSettings()
-  const isMac = isMacPlatform()
-  const shortcut = isMac ? '⌘ Enter' : 'Ctrl Enter'
   const [keyword, setKeyword] = useState('')
   const [debouncedKeyword, setDebouncedKeyword] = useState('')
   const [contentType, setContentType] = useState<ContentType | ''>('')
@@ -61,7 +58,6 @@ export default function AtomsView({ readOnly, composer, selectedId, onOpen, onBa
   const [error, setError] = useState<string | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
 
-  const { text: newText, type: newType, isSaving, failedDrafts, saveFailed } = composer
   const composerRef = useRef<HTMLTextAreaElement>(null)
   const filterRef = useRef<HTMLInputElement>(null)
   const backRef = useRef<HTMLButtonElement>(null)
@@ -337,10 +333,7 @@ export default function AtomsView({ readOnly, composer, selectedId, onOpen, onBa
     snackTimer.current = window.setTimeout(() => setSnack(null), 5000)
   }
 
-  async function handleCreate(e: FormEvent) {
-    e.preventDefault()
-    const editor = composerRef.current
-    if (!await composer.save() || !editor?.isConnected) return
+  function handleCreated() {
     setKeyword('')
     setDebouncedKeyword('')
     setContentType('')
@@ -456,49 +449,9 @@ export default function AtomsView({ readOnly, composer, selectedId, onOpen, onBa
         <CatalogueRefresh compact reload={() => setReloadKey(k => k + 1)} />
       </div>
 
-      {detailId === undefined && <form className="card composer" onSubmit={handleCreate}>
-        <textarea
-          ref={composerRef}
-          rows={Math.min(6, newText.split('\n', 6).length)}
-          placeholder={t(newType === 'IMAGE_URL' ? 'atoms.imagePlaceholder' : 'atoms.composer.placeholder')}
-          onKeyDown={e => {
-            if (e.key !== 'Enter' || !(isMac ? e.metaKey : e.ctrlKey) || e.altKey || e.shiftKey ||
-                e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
-            e.preventDefault()
-            if (!e.repeat) e.currentTarget.form?.requestSubmit()
-          }}
-          value={newText}
-          aria-label={t('atoms.composer.title')}
-          aria-invalid={newText.length > 10000}
-          onChange={(e) => composer.editText(e.target.value)}
-        />
-        <div className="form-actions">
-          <select aria-label={t('atoms.composer.format')} value={newType}
-            onChange={e => composer.editType(e.target.value as ContentType)}>
-            <option value="TEXT">{t(formats.TEXT)}</option>
-            <option value="MARKDOWN">{t(formats.MARKDOWN)}</option>
-            <option value="IMAGE_URL">{t(formats.IMAGE_URL)}</option>
-          </select>
-          <span className="composer-tip" role={newText.length > 10000 ? 'alert' : undefined}>
-            {newText.length > 10000 && t('atoms.tooLong')} <span className="char-count">{newText.length}</span><span className="char-max"> / 10000</span>
-          </span>
-          <kbd className="save-keys">{shortcut}</kbd>
-          <button title={shortcut} className="btn primary" type="submit" disabled={isSaving || !newText.trim() || newText.length > 10000}>
-            <PlusIcon size={16} />
-            {isSaving ? t('atoms.saving') : t('atoms.composer.submit')}
-          </button>
-        </div>
-        {saveFailed && <div role="alert" className="error">{t('atoms.saveFailed')}</div>}
-        {failedDrafts.map(draft => (
-          <div className="recovered-draft" key={draft.revision}>
-            <label>{t('atoms.earlierDraft')} · {t(formats[draft.type])}
-              <textarea readOnly value={draft.text} onFocus={e => e.currentTarget.select()} />
-            </label>
-            <button type="button" className="btn" onClick={() =>
-              composer.dismiss(draft)}>{t('atoms.copied')}</button>
-          </div>
-        ))}
-      </form>}
+      {detailId === undefined && (
+        <NoteComposer composer={composer} editorRef={composerRef} onCreated={handleCreated} />
+      )}
 
       {snack && (
         <div className="snackbar" role="status">
@@ -509,7 +462,7 @@ export default function AtomsView({ readOnly, composer, selectedId, onOpen, onBa
         </div>
       )}
 
-      {detailId !== undefined && (saveFailed || failedDrafts.length > 0) &&
+      {detailId !== undefined && (composer.saveFailed || composer.failedDrafts.length > 0) &&
         <button type="button" className="btn error" onClick={onBack}>{t('atoms.newDraft')}</button>}
 
       {!readOnly && confirmDelete && <dialog ref={deleteDialog} className="connection-dialog" aria-labelledby="delete-title"

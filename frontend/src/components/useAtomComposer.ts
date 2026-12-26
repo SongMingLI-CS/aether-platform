@@ -23,8 +23,9 @@ export function useAtomComposer() {
     setSaveFailed(false)
     try {
       await createAtom({ contentText: draft.text, contentType: draft.type })
-      if (draft.revision === revision.current) setText('')
-      return true
+      const unchanged = draft.revision === revision.current
+      if (unchanged) setText('')
+      return unchanged ? 'current' : 'edited'
     } catch {
       setSaveFailed(true)
       if (draft.revision !== revision.current) setFailedDrafts(previous => [draft, ...previous])
