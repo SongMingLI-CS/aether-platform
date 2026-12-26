@@ -59,11 +59,26 @@ const DEFAULT_SETTINGS: Settings = {
 
 const SettingsContext = createContext<SettingsContextValue | null>(null)
 
+// Ignore malformed fields independently so a bad preference cannot prevent
+// the user opening the app or accessing a queued note.
+function restoreSettings(base: Settings, raw: unknown): Settings {
+  if (!raw || typeof raw !== 'object') return base
+  const { language, themeMode, density, reduceMotion, accent } = raw as Partial<Settings>
+  return {
+    language: language === 'en' || language === 'zh' ? language : base.language,
+    themeMode: themeMode === 'dark' || themeMode === 'light' || themeMode === 'system' ? themeMode : base.themeMode,
+    density: density === 'compact' || density === 'comfortable' ? density : base.density,
+    reduceMotion: typeof reduceMotion === 'boolean' ? reduceMotion : base.reduceMotion,
+    accent: accent && ['indigo', 'blue', 'sky', 'cyan', 'teal', 'emerald', 'lime',
+      'amber', 'orange', 'rose', 'pink', 'fuchsia', 'violet', 'slate'].includes(accent) ? accent : base.accent,
+  }
+}
+
 function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return DEFAULT_SETTINGS
-    return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<Settings>) }
+    return restoreSettings(DEFAULT_SETTINGS, JSON.parse(raw))
   } catch {
     return DEFAULT_SETTINGS
   }
@@ -95,7 +110,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       .get()
       .then((stored) => {
         if (stored && typeof stored === 'object') {
-          setSettings((prev) => ({ ...DEFAULT_SETTINGS, ...prev, ...(stored as Partial<Settings>) }))
+          setSettings((prev) => restoreSettings(prev, stored))
         }
       })
       .catch(() => {})

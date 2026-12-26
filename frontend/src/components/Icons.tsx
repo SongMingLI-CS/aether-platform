@@ -216,3 +216,23 @@ export function CrosshairIcon(props: IconProps) {
     </Icon>
   )
 }
+
+export function NoteIcon(props: IconProps) {
+  return <Icon {...props}>
+    <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z" />
+    <path d="M14 3v6h6M8 12h8M8 16h5" />
+  </Icon>
+}
+
+export function ComposeIcon(props: IconProps) {
+  return <Icon {...props}>
+    <path d="m14 5 2-2a2.8 2.8 0 0 1 4 4L9 18l-5 1 1-5zM14 5l4 4M3 22h18"/>
+  </Icon>
+}
+
+export function KeyboardIcon(props: IconProps) {
+  return <Icon {...props}>
+    <rect x="2" y="5" width="20" height="14" rx="3" />
+    <path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8" />
+  </Icon>
+}

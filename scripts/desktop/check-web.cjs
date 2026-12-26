@@ -19,9 +19,9 @@ const links = [0, 1].map(i => ({
 
 // A real ephemeral origin also exercises module loading, HTTP and IndexedDB.
 // Avoid intercepting the initial navigation through the browser automation protocol.
-async function serve(assets, errors, draft, graphFailures = 0) {
+async function serve(assets, errors, draft, graphFailures = 0, catalogue) {
   const libraryId = '11223344-1111-4321-8000-123456789012'
-  const rows = [...notes]
+  const rows = catalogue?.rows ?? [...notes]
   const creates = []
   const requests = []
   let origin
@@ -32,8 +32,10 @@ async function serve(assets, errors, draft, graphFailures = 0) {
       assert.equal(url.origin, origin)
       const path = url.pathname
       requests.push(req.method + ' ' + path)
-      res.setHeader('Cache-Control', 'no-store')
-      res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'none'; base-uri 'none'")
+      res.setHeader('Cache-Control', path.startsWith('/offline/') ? 'no-cache' : 'no-store')
+      const script = path.startsWith('/offline/') ? "'self'" : "'self' 'unsafe-inline'"
+      res.setHeader('Content-Security-Policy', "default-src 'self'; script-src " + script +
+        "; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'none'; base-uri 'none'")
       const ok = (data, status = 200) => {
         res.writeHead(status, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ code: 0, data, message: 'OK', timestamp: date }))
@@ -64,20 +66,31 @@ async function serve(assets, errors, draft, graphFailures = 0) {
           return res.writeHead(503).end()
         }
         const asset = assets.get(path)
-        res.writeHead(200, { 'Content-Type': asset.contentType })
+        res.writeHead(asset.status || 200, { 'Content-Type': asset.contentType, ...asset.headers })
         return res.end(asset.body)
       }
       if (path === '/favicon.ico') return res.writeHead(204).end()
       if (path === '/api/ping') return ok({ status: 'Aether Core-Zero Online' })
       if (path === '/api/v1/capabilities') return ok({
         libraryId, epoch: '1', protocolVersion: 1,
-        features: ['atom-create-v1', 'atom-version-v1', 'atom-delete-v1'],
+        features: ['atom-create-v1', 'atom-version-v1', 'atom-delete-v1', ...(catalogue ? ['catalogue-revision-v1'] : [])],
+        catalogueRevision: catalogue?.revision,
       })
+      if (catalogue && path === '/api/v1/atoms/64') return ok(rows.at(-1))
+      if (catalogue && path === '/api/v1/atoms/64/connections') {
+        return ok({ content: [], page: 0, size: 10, totalPages: 0, totalElements: 0 })
+      }
       if (path === '/api/v1/atoms/4' && creates.length) return ok(rows[0])
       if (path === '/api/v1/atoms' || path === '/api/v1/connections' || path === '/api/v1/atoms/4/connections') {
         const content = path.endsWith('atoms') ? rows : path.includes('/4/') ? [] : links
-        assert.equal(url.searchParams.get('page'), '0')
         const size = Number(url.searchParams.get('size'))
+        if (catalogue && path.endsWith('atoms')) {
+          const page = Number(url.searchParams.get('page'))
+          assert(page >= 0 && size > 0 && size <= 100)
+          return ok({ content: rows.slice(page * size, (page + 1) * size), page, size,
+            totalPages: Math.ceil(rows.length / size), totalElements: rows.length })
+        }
+        assert.equal(url.searchParams.get('page'), '0')
         assert(size >= content.length && size <= 100)
         return ok({ content, page: 0, size, totalPages: content.length ? 1 : 0, totalElements: content.length })
       }
@@ -90,7 +103,12 @@ async function serve(assets, errors, draft, graphFailures = 0) {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   origin = 'http://127.0.0.1:' + server.address().port
-  return { origin, requests, creates, close: () => {
+  const reopen = async () => {
+    server.listen(Number(new URL(origin).port), '127.0.0.1')
+    await once(server, 'listening')
+  }
+  return { origin, requests, creates, reopen, close: () => {
+    if (!server.listening) return
     const closed = once(server, 'close')
     server.close()
     server.closeAllConnections()
@@ -254,6 +272,7 @@ async function testViewport(browser, assets, language, width, height) {
     await page.getByRole('button', { name: language === 'zh' ? '设置' : 'Settings', exact: true }).tap()
     const settings = page.locator('.settings[role="dialog"]')
     await settings.waitFor()
+    assert(await settings.evaluate(d => d.matches(':modal') && d.contains(document.activeElement)))
     // Measure after the opening scale animation, even without screenshots in CI.
     await settings.evaluate(async el => {
       await document.fonts.ready
@@ -396,6 +415,155 @@ async function testViewport(browser, assets, language, width, height) {
   }
 }
 
+// Assert the useful first viewport, not just the presence of virtual rows.
+async function testWorkspace(browser, assets, language, width, height) {
+  const context = await browser.newContext({
+    viewport: { width, height }, hasTouch: width < 900,
+    serviceWorkers: 'block', reducedMotion: 'reduce',
+  })
+  const errors = []
+  const draft = '原稿 line one\nKeep this draft while reading.'
+  const fixture = await serve(assets, errors, draft)
+  const shots = process.env.AETHER_TEST_SHOTS
+  try {
+    const page = await context.newPage()
+    page.on('pageerror', error => errors.push(error.message))
+    page.setDefaultTimeout(16000)
+    await page.addInitScript(prefs => localStorage.setItem('aether.settings.v1', JSON.stringify(prefs)), {
+      language, themeMode: language === 'zh' ? 'light' : 'dark',
+    })
+    await page.goto(fixture.origin)
+    await page.locator('.sync-toggle .dot.ok').waitFor()
+    await page.locator('.atom-content').nth(2).waitFor()
+    await page.evaluate(() => document.fonts.ready)
+    const layout = await page.evaluate(() => {
+      const rect = sel => document.querySelector(sel).getBoundingClientRect()
+      const list = rect('.virtual-list')
+      const cards = [...document.querySelectorAll('.atom-item')].map(item => item.getBoundingClientRect())
+      const full = cards.filter(r => r.y >= Math.max(list.y, 0) - 1 &&
+        r.bottom <= Math.min(list.bottom, innerHeight) + 1).length
+      return { full, start: Math.round(list.y), overflow: document.documentElement.scrollWidth - innerWidth,
+        side: rect('.tabs').right <= rect('.composer').left, editor: Math.round(rect('.composer').height) }
+    })
+    const trace = JSON.stringify({ width, height, language, ...layout })
+    if (shots) {
+      await mkdir(shots, { recursive: true })
+      await page.screenshot({ path: join(shots, 'workspace-' + language + '-' + width + '.png') })
+    }
+    assert(layout.full >= (width >= 900 ? 3 : 2), trace)
+    assert(layout.editor <= 160 && layout.overflow === 0 && layout.side === (width >= 900), trace)
+    const editor = page.locator('form.composer textarea')
+    await editor.fill(draft)
+    await editor.dispatchEvent('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, isComposing: true })
+    assert.equal(await editor.inputValue(), draft)
+    await page.getByRole('tab').nth(1).click()
+    await page.locator('.conn-path').nth(1).waitFor()
+    assert.equal(await page.locator('.atom-item').first().locator('.sim').count(), 0)
+    assert.equal(await page.locator('.atom-item').last().locator('.sim').count(), 1)
+    await page.getByRole('tab').first().click()
+    await page.locator('.atom-content').nth(2).waitFor()
+    assert.equal(await editor.inputValue(), draft)
+    assert.equal(fixture.creates.length, 0)
+    await context.setOffline(true)
+    await page.waitForFunction(() => !navigator.onLine)
+    await page.locator('.open-palette').click()
+    await page.locator('.palette-input input').fill('矩阵')
+    const result = page.locator('.palette-item').filter({ hasText: '矩阵' })
+    await result.locator('mark').waitFor()
+    await result.click()
+    await page.locator('.selected-atom').waitFor()
+    await page.locator('.atom-content').filter({ hasText: '逐列计算' }).waitFor()
+    assert.equal(await editor.isVisible(), false)
+    assert.equal(await page.locator('.atom-content').count(), 1)
+    await page.locator('.selected-atom').click()
+    assert.equal(await editor.inputValue(), draft)
+    if (width < 900) {
+      await editor.fill('one line')
+      const submit = page.locator('.composer button[type="submit"]')
+      const pressed = await submit.boundingBox()
+      await editor.blur()
+      const released = await submit.boundingBox()
+      assert(Math.abs(pressed.y - released.y) < 1, 'the save button moved on blur')
+      await editor.fill(draft)
+    }
+    await editor.press('ControlOrMeta+Enter')
+    await page.waitForFunction(() => document.querySelector('.composer textarea')?.value === '')
+    await page.locator('.atom-content').filter({ hasText: 'Keep this draft' }).waitFor()
+    assert.equal(fixture.creates.length, 0)
+    const pending = page.locator('.atom-body').filter({ hasText: 'Keep this draft' })
+    await pending.click()
+    await page.locator('.selected-atom').waitFor()
+    await page.locator('.atom-body:disabled').filter({ hasText: 'Keep this draft' }).waitFor()
+    assert.equal(await page.locator('.reading .atom-actions').count(), 0)
+    assert.deepEqual(errors, [])
+    console.log('PASS reading, draft, IME and shortcuts', trace)
+  } finally {
+    try { await context.close() } finally { await fixture.close() }
+  }
+}
+
+// Keep the first page and total unchanged. A new server revision is enough to
+// invalidate a later page even when the visible rows on page one are identical.
+async function testReadingPosition(browser, assets) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, reducedMotion: 'reduce' })
+  const catalogue = { revision: '1', rows: Array.from({ length: 64 }, (_, i) => ({
+    ...notes[0], id: i + 1, contentText: 'Note ' + (i + 1) + '\nA second line for this entry.',
+  })) }
+  const errors = []
+  const site = await serve(assets, errors, 'unused', 0, catalogue)
+  try {
+    const page = await context.newPage()
+    page.setDefaultTimeout(20000)
+    page.on('pageerror', e => errors.push(e.message))
+    await page.addInitScript(() => localStorage.setItem('aether.settings.v1',
+      JSON.stringify({ language: 'invalid', themeMode: 'dark', density: 'old', reduceMotion: 'no' })))
+    await page.goto(site.origin)
+    await page.locator('.sync-toggle .dot.ok').waitFor()
+    await page.locator('.atom-body').first().waitFor()
+    const html = page.locator('html')
+    assert.equal(await html.getAttribute('lang'), 'zh-CN')
+    assert.equal(await html.getAttribute('data-theme'), 'dark')
+    assert.equal(await html.getAttribute('data-density'), 'comfortable')
+    assert.equal(await html.getAttribute('data-reduce-motion'), null)
+    const settings = page.getByRole('button', { name: '设置', exact: true })
+    await settings.focus()
+    await page.keyboard.press('Enter')
+    await page.locator('dialog.settings[open]').waitFor()
+    await page.keyboard.press('Control+k')
+    assert.equal(await page.locator('.palette[open]').count(), 0)
+    await page.keyboard.press('Escape')
+    await page.locator('dialog.settings').waitFor({ state: 'hidden' })
+    assert(await settings.evaluate(e => document.activeElement === e))
+    const list = page.locator('.virtual-list')
+    const end = async () => {
+      await list.evaluate(el => { el.scrollTop = el.scrollHeight })
+      await page.waitForFunction(() => document.querySelector('.virtual-list')?.scrollHeight > 5700)
+      await list.evaluate(el => { el.scrollTop = el.scrollHeight })
+    }
+    const last = page.locator('[data-index="63"] .atom-body')
+    await end()
+    await last.click()
+    await page.locator('.reading .atom-content').filter({ hasText: 'Note 64' }).waitFor()
+    await page.locator('.selected-atom').click()
+    await page.waitForFunction(() => document.activeElement?.matches('[data-index="63"] .atom-body'))
+    assert(await list.evaluate(el => el.scrollTop > 4000))
+    await last.click()
+    await page.locator('.reading .atom-content').filter({ hasText: 'Note 64' }).waitFor()
+    catalogue.revision = '2'
+    catalogue.rows[63] = { ...catalogue.rows[63], contentText: 'Replacement note', version: 1 }
+    await page.locator('.selected-atom').click()
+    await page.locator('[data-index="0"] .atom-body').waitFor()
+    assert.equal(await last.count(), 0)
+    await end()
+    await last.filter({ hasText: 'Replacement note' }).waitFor()
+    assert.equal(await page.getByText('Note 64', { exact: true }).count(), 0)
+    assert.deepEqual(errors, [])
+    console.log('PASS 64 notes, modal focus, invalid preferences, reading position and changed revision')
+  } finally {
+    try { await context.close() } finally { await site.close() }
+  }
+}
+
 async function main() {
   const dir = join(__dirname, '../../frontend/dist')
   const assets = new Map([['/', { contentType: 'text/html; charset=utf-8', body: await readFile(join(dir, 'index.html')) }]])
@@ -406,17 +574,14 @@ async function main() {
       body: await readFile(join(dir, 'assets', name)),
     })
   }
-  const type = { chromium, firefox, webkit }[process.env.AETHER_TEST_BROWSER || 'chromium']
-  const browser = await type.launch({
-    headless: true, slowMo: Number(process.env.AETHER_TEST_SLOW_MO || 0),
-    ...(type === chromium ? { executablePath: process.env.CHROME_BIN, args: [
-      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--no-proxy-server',
-      '--disable-background-networking', '--disable-extensions', '--disable-sync', '--disable-component-update',
-      '--disable-crashpad-for-testing', '--disable-crash-reporter', '--noerrdialogs', '--disable-gpu',
-    ] } : {}),
-  })
+  const browser = await launch()
   try {
-    console.log('Browser', type.name(), browser.version())
+    console.log('Browser', browser.browserType().name(), browser.version())
+    for (const language of ['zh', 'en']) {
+      await testWorkspace(browser, assets, language, 1280, 720)
+      await testWorkspace(browser, assets, language, 390, 844)
+    }
+    await testReadingPosition(browser, assets)
     await testGraphRecovery(browser, assets, true)
     await testGraphRecovery(browser, assets, false)
     for (const [w, h] of [[320, 568], [360, 740], [390, 844], [412, 860], [768, 1024], [844, 390]]) {
@@ -427,4 +592,17 @@ async function main() {
   }
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1 })
+function launch() {
+  const type = { chromium, firefox, webkit }[process.env.AETHER_TEST_BROWSER || 'chromium']
+  return type.launch({
+    headless: true, slowMo: Number(process.env.AETHER_TEST_SLOW_MO || 0),
+    ...(type === chromium ? { executablePath: process.env.CHROME_BIN, args: [
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--no-proxy-server',
+      '--disable-background-networking', '--disable-extensions', '--disable-sync', '--disable-component-update',
+      '--disable-crashpad-for-testing', '--disable-crash-reporter', '--noerrdialogs', '--disable-gpu',
+    ] } : {}),
+  })
+}
+
+module.exports = { serve, launch }
+if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1 })

@@ -5,9 +5,10 @@ import { isConnectionUpdate } from '../sync'
 import type { AtomResponse } from '../types'
 import { useSettings } from '../settings'
 import { isMacPlatform } from '../platform'
-import { GearIcon, LinkIcon, MoonIcon, PlusIcon, SparklesIcon, SunIcon, XIcon } from './Icons'
+import { Highlight } from './NoteText'
+import { GearIcon, KeyboardIcon, LinkIcon, MoonIcon, NetworkIcon, NoteIcon, PlusIcon, SearchIcon, SunIcon, XIcon } from './Icons'
 
-type Tab = 'atoms' | 'connections'
+type Tab = 'atoms' | 'connections' | 'graph'
 
 interface Command {
   id: string
@@ -128,7 +129,7 @@ export default function CommandPalette({
         id: 'shortcuts',
         label: t('settings.shortcuts.panel'),
         hint: isMac ? '⌘/' : 'Ctrl+/',
-        icon: <SparklesIcon size={16} />,
+        icon: <KeyboardIcon size={16} />,
         run: () => {
           onOpenShortcuts()
           onClose()
@@ -137,9 +138,18 @@ export default function CommandPalette({
       {
         id: 'go-atoms',
         label: t('app.tab.atoms'),
-        icon: <SparklesIcon size={16} />,
+        icon: <NoteIcon size={16} />,
         run: () => {
           onSwitchTab('atoms')
+          onClose()
+        },
+      },
+      {
+        id: 'go-graph',
+        label: t('app.tab.graph'),
+        icon: <NetworkIcon size={16} />,
+        run: () => {
+          onSwitchTab('graph')
           onClose()
         },
       },
@@ -209,7 +219,7 @@ export default function CommandPalette({
       onClick={e => { if (e.target === e.currentTarget) onClose() }}
     >
       <div className="palette-input">
-        <SparklesIcon size={18} className="palette-prefix" />
+        <SearchIcon size={18} className="palette-prefix" />
         <input
           ref={inputRef}
           value={query}
@@ -233,7 +243,7 @@ export default function CommandPalette({
         ) : (
           items.map((item, i) => {
             const label = item.type === 'command' ? item.command!.label : item.atom!.contentText
-            const icon = item.type === 'command' ? item.command!.icon : <SparklesIcon size={16} />
+            const icon = item.type === 'command' ? item.command!.icon : <NoteIcon size={16} />
             const hint = item.type === 'command' ? item.command!.hint
               : item.atom!.id < 0 ? t('atoms.localOnly') : `#${item.atom!.id}`
             const key = item.type === 'command' ? item.command!.id : `atom-${item.atom!.id}`
@@ -241,11 +251,13 @@ export default function CommandPalette({
               <button
                 key={key}
                 className={i === active ? 'palette-item active' : 'palette-item'}
+                aria-label={item.type === 'atom' ? label : undefined}
                 onMouseEnter={() => setActive(i)}
                 onClick={() => run(item)}
               >
                 <span className="palette-icon">{icon}</span>
-                <span className="palette-label">{label}</span>
+                <span className="palette-label">{item.type === 'atom'
+                  ? <Highlight text={label} query={query} /> : label}</span>
                 {hint && <span className="palette-hint">{hint}</span>}
               </button>
             )

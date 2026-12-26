@@ -134,7 +134,13 @@ async function checkedPage(params: AtomQuery, library: Mirror['library']) {
 export async function listAtoms(params: AtomQuery) {
   const { mirror, library, initial, versioned } = await readScope()
   const cached = mirror?.library ? await atomSnapshot(mirror.library) : undefined
-  if (cached?.local) return { ...paginateAtoms(cached.atoms, params), snapshot: 'cache/' + cached.key }
+  // The first page is always fetched again after reading a note. Only allow
+  // previously loaded pages to follow it for an identical, versioned library.
+  function fromMirror(local: Awaited<ReturnType<typeof atomSnapshot>>) {
+    const snapshot = JSON.stringify(['cache', mirror?.library, local.key, local.revision])
+    return { ...paginateAtoms(local.atoms, params), snapshot, resumable: true }
+  }
+  if (cached?.local) return fromMirror(cached)
   try {
     const before = initial ?? (versioned === false ? undefined : await readCapabilities())
     if (before && library && !sameLibrary(library, before.library)) throw new ListChanged()
@@ -150,12 +156,12 @@ export async function listAtoms(params: AtomQuery) {
       }
     }
     const snapshot = ['server', scope?.libraryId, scope?.epoch, before?.catalogueRevision, cached?.offsets].join('/')
-    return { ...page, snapshot }
+    return { ...page, snapshot, resumable: before?.catalogueRevision !== undefined }
   } catch (error) {
     if (!isOfflineError(error) || !mirror?.library) throw error
     const local = await atomSnapshot(mirror.library, true)
     if (!local.atoms.length && !local.complete) throw error
-    return { ...paginateAtoms(local.atoms, params), snapshot: 'cache/' + local.key }
+    return fromMirror(local)
   }
 }
 

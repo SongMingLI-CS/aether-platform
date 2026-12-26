@@ -1,3 +1,4 @@
+import { NoteDate, NoteText } from './NoteText'
 import CatalogueRefresh from './CatalogueRefresh'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { listConnections, updateConnectionStatus } from '../api'
@@ -28,8 +29,8 @@ const STATUS_CLASS: Record<ConnectionStatus, string> = {
   IGNORED: 'ignored',
 }
 
-export default function ConnectionsView({ readOnly }: { readOnly: boolean }) {
-  const { t } = useSettings()
+export default function ConnectionsView({ readOnly, onOpen }: { readOnly: boolean; onOpen: (id: number) => void }) {
+  const { t, settings } = useSettings()
   const [status, setStatus] = useState<ConnectionStatus | ''>('')
   const [page, setPage] = useState(0)
   const [connections, setConnections] = useState<ConnectionResponse[]>([])
@@ -98,9 +99,13 @@ export default function ConnectionsView({ readOnly }: { readOnly: boolean }) {
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
 
   return (
-    <div className="panel">
-      <div className="card toolbar">
-        <select
+    <div className="panel connections">
+      <div className="toolbar">
+        <div className="page-title">
+          <h2>{t('app.tab.connections')}</h2>
+          {!loading && !error && <span className="count">{t('common.total', { total })}</span>}
+        </div>
+        <select aria-label={t('connections.filter.all')}
           value={status}
           onChange={(e) => {
             setStatus(e.target.value as ConnectionStatus | '')
@@ -112,7 +117,7 @@ export default function ConnectionsView({ readOnly }: { readOnly: boolean }) {
           <option value="CONFIRMED">{t('connections.status.confirmed')}</option>
           <option value="IGNORED">{t('connections.status.ignored')}</option>
         </select>
-        <CatalogueRefresh reload={() => setReloadKey(k => k + 1)} />
+        <CatalogueRefresh compact reload={() => setReloadKey(k => k + 1)} />
       </div>
 
       {saveFailed && <div className="error" role="alert">{t('connections.unverified')}</div>}
@@ -123,7 +128,7 @@ export default function ConnectionsView({ readOnly }: { readOnly: boolean }) {
         </div>
       )}
 
-      <div className="card list">
+      <div className="list">
         {loading ? (
           <SkeletonList rows={4} />
         ) : connections.length === 0 ? (
@@ -134,20 +139,23 @@ export default function ConnectionsView({ readOnly }: { readOnly: boolean }) {
           connections.map((c) => (
             <div key={c.id} className="atom-item">
               <div className="conn">
-                <span className="badge sim">{(c.similarity * 100).toFixed(1)}%</span>
                 <span className="conn-path">
-                  <strong>{c.sourceText}</strong>
-                  <span className="arrow">→</span>
-                  <strong>{c.targetText}</strong>
+                  <button className="endpoint" onClick={() => onOpen(c.sourceAtomId)}>
+                    <NoteText text={c.sourceText} />
+                  </button>
+                  <span className="arrow" aria-hidden="true">↔</span>
+                  <button className="endpoint" onClick={() => onOpen(c.targetAtomId)}>
+                    <NoteText text={c.targetText} />
+                  </button>
                 </span>
-                <span className={`badge ${STATUS_CLASS[c.status]}`}>{t(STATUS_LABEL_KEY[c.status])}</span>
-                {c.origin === 'MANUAL' && (
-                  <span className="badge manual">{t('connections.origin.manual')}</span>
-                )}
               </div>
               <div className="meta">
                 <span className="meta-item">{t(connectionReasonKey(c.origin))}</span>
-                <span className="meta-item">{new Date(c.createdAt).toLocaleString()}</span>
+                {c.origin !== 'MANUAL' && (
+                  <span className="badge sim">{t('connections.score', { value: (c.similarity * 100).toFixed(1) + '%' })}</span>
+                )}
+                <span className={`badge ${STATUS_CLASS[c.status]}`}>{t(STATUS_LABEL_KEY[c.status])}</span>
+                <NoteDate value={c.createdAt} language={settings.language} />
               </div>
               {c.status === 'PENDING' && (
                 <div className="conn-actions">

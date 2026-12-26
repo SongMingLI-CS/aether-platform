@@ -1,7 +1,9 @@
+import { formats, NoteDate, NoteText } from './NoteText'
+import { isMacPlatform } from '../platform'
 import { useConnectionSelection } from './useConnectionSelection'
 import CatalogueRefresh from './CatalogueRefresh'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { DragEvent as ReactDragEvent, FormEvent, MouseEvent } from 'react'
+import type { DragEvent as ReactDragEvent, FormEvent } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import type { AtomComposer } from './useAtomComposer'
 import { deleteAtom, listAtomConnections, listAtoms, ListChanged, selectedAtom } from '../api'
@@ -12,6 +14,9 @@ import {
   AlertIcon,
   ChevronDownIcon,
   ChevronUpIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  NoteIcon,
   LinkIcon,
   PlusIcon,
   SearchIcon,
@@ -28,20 +33,26 @@ interface Snackbar {
   message: string
 }
 
-export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
+export default function AtomsView({ readOnly, composer, selectedId, onOpen, onBack }: {
   readOnly: boolean
   composer: AtomComposer
   selectedId?: number
+  onOpen: (id: number) => void
   onBack: () => void
 }) {
-  const { t } = useSettings()
+  const { t, settings } = useSettings()
+  const isMac = isMacPlatform()
+  const shortcut = isMac ? '⌘ Enter' : 'Ctrl Enter'
   const [keyword, setKeyword] = useState('')
   const [debouncedKeyword, setDebouncedKeyword] = useState('')
   const [contentType, setContentType] = useState<ContentType | ''>('')
   const [atoms, setAtoms] = useState<AtomResponse[]>([])
-  const detailId = selectedId === undefined ? undefined : atoms[0]?.id ?? selectedId
+  // A list response must never be painted as a detail while the new request is starting.
+  const [resultFor, setResultFor] = useState(selectedId)
+  const detailId = selectedId === undefined || selectedId !== resultFor ? selectedId : atoms[0]?.id ?? selectedId
   const [total, setTotal] = useState(0)
-  const [loading, setLoading] = useState(true)
+  const [fetching, setLoading] = useState(true)
+  const loading = fetching || selectedId !== resultFor
   const [loadingMore, setLoadingMore] = useState(false)
   const [pageFailed, setPageFailed] = useState(false)
   const pageInFlight = useRef<number | null>(null)
@@ -52,6 +63,24 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
 
   const { text: newText, type: newType, isSaving, failedDrafts, saveFailed } = composer
   const composerRef = useRef<HTMLTextAreaElement>(null)
+  const filterRef = useRef<HTMLInputElement>(null)
+  const backRef = useRef<HTMLButtonElement>(null)
+  const returnId = useRef<number | undefined>(undefined)
+  const restorePosition = useRef(0)
+  const lastSelection = useRef(selectedId)
+  // A single, short-lived return point. Never persist note contents separately.
+  const previousList = useRef<{
+    id: number; rows: AtomResponse[]; total: number; snapshot?: string; query: string; type: string
+  } | null>(null)
+
+  useLayoutEffect(() => {
+    if (selectedId !== undefined) {
+      backRef.current?.focus({ preventScroll: true })
+    } else if (lastSelection.current !== undefined) {
+      returnId.current = previousList.current?.id ?? lastSelection.current
+    }
+    lastSelection.current = selectedId
+  }, [selectedId])
   const [confirmDelete, setConfirmDelete] = useState<AtomResponse | null>(null)
   const deleteDialog = useRef<HTMLDialogElement>(null)
   const deleting = useRef(false)
@@ -87,8 +116,12 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
   const rowVirtualizer = useVirtualizer({
     count: atoms.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => 96,
+    getItemKey: index => atoms[index].id,
+    estimateSize: () => 100,
     measureElement: (el: Element) => el.getBoundingClientRect().height,
+    // A row can reflow as the viewport and editor resize together. Avoid
+    // changing the measured layout inside the observer's own delivery cycle.
+    useAnimationFrameWithResizeObserver: true,
     overscan: 6,
   })
 
@@ -97,9 +130,32 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
   useLayoutEffect(() => {
     if (!loading && resetScroll.current && parentRef.current) {
       resetScroll.current = false
-      rowVirtualizer.scrollToOffset(0)
+      const returning = selectedId === undefined && returnId.current !== undefined
+      const index = returning ? atoms.findIndex(a => a.id === returnId.current) : -1
+      if (index >= 0 && previousList.current) {
+        rowVirtualizer.scrollToOffset(restorePosition.current)
+        rowVirtualizer.scrollToIndex(index, { align: 'auto' })
+      } else {
+        rowVirtualizer.scrollToOffset(0)
+      }
+      if (selectedId === undefined) {
+        previousList.current = null
+        restorePosition.current = 0
+        returnId.current = undefined
+      }
+      if (returning) {
+        const parent = parentRef.current
+        const frame = requestAnimationFrame(() => {
+          // Do not steal keystrokes from an editor, filter or dialog opened after Back.
+          if (document.activeElement !== document.body || !parent.isConnected) return
+          const target = parent.querySelector<HTMLButtonElement>('[data-index="' + index + '"] .atom-body:enabled')
+          const fallback = target ?? filterRef.current
+          fallback?.focus({ preventScroll: true })
+        })
+        return () => cancelAnimationFrame(frame)
+      }
     }
-  }, [atoms, loading, rowVirtualizer])
+  }, [atoms, loading, rowVirtualizer, selectedId])
 
   // Debounce the search box so typing doesn't fire a request per keystroke.
   useEffect(() => {
@@ -113,6 +169,7 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
         setEdgeRevision(n => n + 1)
         return
       }
+      previousList.current = null
       queryVersion.current++
       setAtoms([])
       setTotal(0)
@@ -127,6 +184,7 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
   const load = useCallback(() => {
     const version = ++queryVersion.current
     resetScroll.current = true
+    setResultFor(selectedId)
     pageInFlight.current = null
     setPageFailed(false)
     setLoadingMore(false)
@@ -152,9 +210,20 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
       .then((data) => {
         if (version !== queryVersion.current) return
         pageSnapshot.current = data.snapshot
-        setAtoms(data.content)
+        const saved = previousList.current
+        const resume = data.resumable && saved && saved.snapshot === data.snapshot &&
+          saved.query === debouncedKeyword && saved.type === contentType &&
+          saved.total === data.totalElements && saved.rows.length > data.content.length &&
+          data.content.length === PAGE_SIZE && data.content.every((row, index) => {
+            const original = saved.rows[index]
+            return original.id === row.id && original.version === row.version &&
+              original.contentText === row.contentText && original.contentType === row.contentType &&
+              original.updatedAt === row.updatedAt
+          })
+        const rows = resume ? data.content.concat(saved.rows.slice(PAGE_SIZE)) : data.content
+        setAtoms(rows)
         setTotal(data.totalElements)
-        setHasMore(data.content.length < data.totalElements)
+        setHasMore(rows.length < data.totalElements)
       })
       .catch((e: Error) => { if (version === queryVersion.current) setError(e.message) })
       .finally(() => { if (version === queryVersion.current) setLoading(false) })
@@ -233,7 +302,11 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
   }, [atoms.length, hasMore, lastRendered, loadMore, loading, loadingMore, pageFailed])
 
   useEffect(() => {
-    const onFocusComposer = () => composerRef.current?.focus()
+    const onFocusComposer = () => {
+      returnId.current = undefined
+      previousList.current = null
+      composerRef.current?.focus()
+    }
     window.addEventListener('aether:focus-composer', onFocusComposer)
     return () => window.removeEventListener('aether:focus-composer', onFocusComposer)
   }, [])
@@ -268,7 +341,9 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
     e.preventDefault()
     const editor = composerRef.current
     if (!await composer.save() || !editor?.isConnected) return
-    if (selectedId !== undefined) onBack()
+    setKeyword('')
+    setDebouncedKeyword('')
+    setContentType('')
     setReloadKey(k => k + 1)
     showSnack({ message: t('atoms.savedLocal') })
   }
@@ -280,6 +355,7 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
     setConfirmDelete(null)
     try {
       await deleteAtom(atom.id, atom.version)
+      previousList.current = null
       if (selectedId !== undefined) onBack()
       setExpandedId(null)
       setReloadKey(k => k + 1)
@@ -298,15 +374,19 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
     }
   }
 
-  function toggleExpand(id: number) {
-    setExpandedId((cur) => (cur === id ? null : id))
+  function openNote(id: number, from: number) {
+    if (selectedId === undefined) {
+      previousList.current = {
+        id: from, rows: atoms, total, snapshot: pageSnapshot.current,
+        query: debouncedKeyword, type: contentType,
+      }
+      restorePosition.current = parentRef.current?.scrollTop ?? 0
+    }
+    onOpen(id)
   }
 
-  function handleSpotlight(e: MouseEvent<HTMLDivElement>) {
-    const el = e.currentTarget
-    const rect = el.getBoundingClientRect()
-    el.style.setProperty('--mx', `${e.clientX - rect.left}px`)
-    el.style.setProperty('--my', `${e.clientY - rect.top}px`)
+  function toggleExpand(id: number) {
+    setExpandedId((cur) => (cur === id ? null : id))
   }
 
   function handleDragStart(e: ReactDragEvent<HTMLDivElement>, atom: AtomResponse) {
@@ -332,30 +412,78 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
   }
 
   return (
-    <div className="panel">
-      <form className="card composer" onSubmit={handleCreate}>
-        <div className="composer-head">
-          <span className="card-title">{t('atoms.composer.title')}</span>
-          <span className="composer-tip">{t('atoms.composer.tip')}</span>
-        </div>
+    <div className={detailId === undefined ? 'panel notes' : 'panel notes reading'}>
+      <div className="toolbar notes-tools">
+        {detailId !== undefined ? (
+          <button ref={backRef} type="button" className="btn ghost selected-atom" onClick={onBack}>
+            <ChevronLeftIcon size={16} /> {t('atoms.back')}<span>{detailId > 0 ? '#' + detailId : t('atoms.localOnly')}</span>
+          </button>
+        ) : <>
+          <div className="page-title">
+            <h2>{t('app.notes')}</h2>
+            {!loading && !error && <span className="count">{t('common.total', { total })}</span>}
+          </div>
+          <div className="search-field">
+            <SearchIcon size={16} className="search-icon" />
+            <input ref={filterRef}
+              type="text" aria-label={t('atoms.search.placeholder')}
+              placeholder={t('atoms.search.placeholder')}
+              value={keyword}
+              onChange={e => setKeyword(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Escape' && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
+                  setKeyword('')
+                  setDebouncedKeyword('')
+                }
+              }}
+            />
+            {keyword && <button type="button" className="clear-search" aria-label={t('atoms.clearSearch')}
+              onClick={() => { setKeyword(''); setDebouncedKeyword(''); filterRef.current?.focus() }}>
+              <XIcon size={15} />
+            </button>}
+          </div>
+          <select
+            aria-label={t('atoms.filter.all')}
+            value={contentType}
+            onChange={e => setContentType(e.target.value as ContentType | '')}
+          >
+            <option value="">{t('atoms.filter.all')}</option>
+            <option value="TEXT">{t(formats.TEXT)}</option>
+            <option value="MARKDOWN">{t(formats.MARKDOWN)}</option>
+            <option value="IMAGE_URL">{t(formats.IMAGE_URL)}</option>
+          </select>
+        </>}
+        <CatalogueRefresh compact reload={() => setReloadKey(k => k + 1)} />
+      </div>
+
+      {detailId === undefined && <form className="card composer" onSubmit={handleCreate}>
         <textarea
           ref={composerRef}
-          placeholder={t('atoms.composer.placeholder')}
+          rows={Math.min(6, newText.split('\n', 6).length)}
+          placeholder={t(newType === 'IMAGE_URL' ? 'atoms.imagePlaceholder' : 'atoms.composer.placeholder')}
+          onKeyDown={e => {
+            if (e.key !== 'Enter' || !(isMac ? e.metaKey : e.ctrlKey) || e.altKey || e.shiftKey ||
+                e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
+            e.preventDefault()
+            if (!e.repeat) e.currentTarget.form?.requestSubmit()
+          }}
           value={newText}
           aria-label={t('atoms.composer.title')}
           aria-invalid={newText.length > 10000}
           onChange={(e) => composer.editText(e.target.value)}
         />
         <div className="form-actions">
-          <span className="composer-tip" role={newText.length > 10000 ? 'alert' : undefined}>
-            {newText.length > 10000 && t('atoms.tooLong')} {newText.length} / 10000
-          </span>
-          <select value={newType} onChange={(e) => composer.editType(e.target.value as ContentType)}>
-            <option value="TEXT">TEXT</option>
-            <option value="MARKDOWN">MARKDOWN</option>
-            <option value="IMAGE_URL">IMAGE_URL</option>
+          <select aria-label={t('atoms.composer.format')} value={newType}
+            onChange={e => composer.editType(e.target.value as ContentType)}>
+            <option value="TEXT">{t(formats.TEXT)}</option>
+            <option value="MARKDOWN">{t(formats.MARKDOWN)}</option>
+            <option value="IMAGE_URL">{t(formats.IMAGE_URL)}</option>
           </select>
-          <button className="btn primary" type="submit" disabled={isSaving || !newText.trim() || newText.length > 10000}>
+          <span className="composer-tip" role={newText.length > 10000 ? 'alert' : undefined}>
+            {newText.length > 10000 && t('atoms.tooLong')} <span className="char-count">{newText.length}</span><span className="char-max"> / 10000</span>
+          </span>
+          <kbd className="save-keys">{shortcut}</kbd>
+          <button title={shortcut} className="btn primary" type="submit" disabled={isSaving || !newText.trim() || newText.length > 10000}>
             <PlusIcon size={16} />
             {isSaving ? t('atoms.saving') : t('atoms.composer.submit')}
           </button>
@@ -363,14 +491,14 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
         {saveFailed && <div role="alert" className="error">{t('atoms.saveFailed')}</div>}
         {failedDrafts.map(draft => (
           <div className="recovered-draft" key={draft.revision}>
-            <label>{t('atoms.earlierDraft')} · {draft.type}
+            <label>{t('atoms.earlierDraft')} · {t(formats[draft.type])}
               <textarea readOnly value={draft.text} onFocus={e => e.currentTarget.select()} />
             </label>
             <button type="button" className="btn" onClick={() =>
               composer.dismiss(draft)}>{t('atoms.copied')}</button>
           </div>
         ))}
-      </form>
+      </form>}
 
       {snack && (
         <div className="snackbar" role="status">
@@ -381,34 +509,8 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
         </div>
       )}
 
-      <div className="card toolbar">
-        {detailId !== undefined ? (
-          <button type="button" className="btn selected-atom" onClick={onBack}>
-            <XIcon size={16} /> {detailId > 0 ? '#' + detailId : t('atoms.localOnly')} · {t('atoms.back')}
-          </button>
-        ) : <>
-          <div className="search-field">
-            <SearchIcon size={16} className="search-icon" />
-            <input
-              type="text"
-              placeholder={t('atoms.search.placeholder')}
-              value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
-            />
-          </div>
-          <select
-            value={contentType}
-            onChange={(e) => setContentType(e.target.value as ContentType | '')}
-          >
-            <option value="">{t('atoms.filter.all')}</option>
-            <option value="TEXT">TEXT</option>
-            <option value="MARKDOWN">MARKDOWN</option>
-            <option value="IMAGE_URL">IMAGE_URL</option>
-          </select>
-        </>}
-        <CatalogueRefresh reload={() => setReloadKey(k => k + 1)} />
-        <span className="count">{t('common.total', { total })}</span>
-      </div>
+      {detailId !== undefined && (saveFailed || failedDrafts.length > 0) &&
+        <button type="button" className="btn error" onClick={onBack}>{t('atoms.newDraft')}</button>}
 
       {!readOnly && confirmDelete && <dialog ref={deleteDialog} className="connection-dialog" aria-labelledby="delete-title"
         onCancel={() => setConfirmDelete(null)}>
@@ -430,7 +532,7 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
         </div>
       )}
 
-      <div className="card list virtual-card">
+      <div className="list virtual-card">
         {loading ? (
           <SkeletonList rows={6} />
         ) : error && !atoms.length ? null : atoms.length === 0 ? (
@@ -466,45 +568,55 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
                   >
                     <div
                       className={`atom-item${dragId === atom.id ? ' dragging' : ''}${dropTargetId === atom.id ? ' drop-target' : ''}`}
-                      draggable={!readOnly && atom.id > 0 && !linking.busy && !linking.sourceId}
+                      draggable={detailId === undefined && !readOnly && atom.id > 0 && !linking.busy && !linking.sourceId}
                       onDragStart={(e) => handleDragStart(e, atom)}
                       onDragOver={(e) => handleDragOver(e, atom.id)}
                       onDragLeave={() => setDropTargetId((cur) => (cur === atom.id ? null : cur))}
                       onDrop={(e) => handleDrop(e, atom)}
                       onDragEnd={() => setDragId(null)}
-                      onMouseMove={handleSpotlight}
                     >
                       <div className="atom-main">
+                        {detailId === undefined && <span className="file-icon"><NoteIcon size={19} /></span>}
                         <button
                           type="button"
                           className="atom-body"
-                          disabled={atom.id < 0}
-                          onClick={() => toggleExpand(atom.id)}
-                          title={expandedId === atom.id ? t('atoms.collapseConnections') : t('atoms.viewConnections')}
+                          disabled={detailId !== undefined && atom.id < 0}
+                          onClick={() => {
+                            if (detailId !== undefined) {
+                              if (window.getSelection()?.isCollapsed !== false) toggleExpand(atom.id)
+                              return
+                            }
+                            openNote(atom.id, atom.id)
+                          }}
+                          title={detailId === undefined ? t('atoms.readNote')
+                            : expandedId === atom.id ? t('atoms.collapseConnections') : t('atoms.viewConnections')}
                         >
-                          <div className="atom-content">{atom.contentText}</div>
-                          <div className="meta">
-                            <span className="badge type">{atom.contentType}</span>
-                            <span className="meta-item mono">{atom.id > 0 ? '#' + atom.id : t('atoms.localOnly')}</span>
-                            <span className="meta-item mono">v{atom.version}</span>
-                            <span className="meta-item">{new Date(atom.updatedAt).toLocaleString()}</span>
-                          </div>
+                          <span className="atom-content">
+                            <NoteText text={atom.contentText} query={detailId === undefined ? debouncedKeyword : ''} />
+                          </span>
+                          <span className="meta">
+                            <span className="meta-item"><NoteDate value={atom.updatedAt} language={settings.language} /></span>
+                            <span className="meta-item">{t(formats[atom.contentType])}</span>
+                            {atom.id < 0 && <span className="badge pending">{t('atoms.localOnly')}</span>}
+                          </span>
                         </button>
                         {atom.id > 0 && <div className="atom-actions">
                           {selectedId === undefined && <button type="button" className="btn ghost link-atom"
                             disabled={readOnly || linking.busy || linking.sourceId === atom.id}
                             aria-pressed={linking.sourceId === atom.id}
+                            title={linking.sourceId && linking.sourceId !== atom.id ? t('connections.pick') : t('connections.start')}
                             onClick={() => linking.pick(atom)}>
                             <LinkIcon size={16} />
-                            {linking.sourceId && linking.sourceId !== atom.id ? t('connections.pick') : t('connections.start')}
+                            <span>{linking.sourceId && linking.sourceId !== atom.id ? t('connections.pick') : t('connections.start')}</span>
                           </button>}
                           <button type="button" className="btn ghost" aria-expanded={expandedId === atom.id}
+                            title={expandedId === atom.id ? t('atoms.collapseConnections') : t('atoms.viewConnections')}
                             onClick={() => toggleExpand(atom.id)}>
                             {expandedId === atom.id ? <ChevronUpIcon size={16} /> : <ChevronDownIcon size={16} />}
-                            {expandedId === atom.id ? t('atoms.collapse') : t('atoms.viewConnections')}
+                            <span>{expandedId === atom.id ? t('atoms.collapse') : t('atoms.viewConnections')}</span>
                           </button>
                           <button
-                            className="btn danger square"
+                            className="btn ghost square delete-note"
                             disabled={readOnly || deleteBusy || linking.busy}
                             onClick={() => setConfirmDelete(atom)}
                             title={t('common.delete')}
@@ -528,16 +640,25 @@ export default function AtomsView({ readOnly, composer, selectedId, onBack }: {
                           ) : connections.length === 0 ? (
                             <div className="empty">{t('atoms.noConnections')}</div>
                           ) : (
-                            connections.map((c) => (
-                              <div key={c.id} className="conn">
-                                <span className="badge sim">{(c.similarity * 100).toFixed(1)}%</span>
-                                <span className="conn-path">
-                                  <span>{c.sourceAtomId === atom.id ? c.targetText : c.sourceText}</span>
-                                  <span className="arrow">→</span>
-                                  <span>{c.sourceAtomId === atom.id ? c.sourceText : c.targetText}</span>
-                                </span>
-                              </div>
-                            ))
+                            <>
+                              <h3>{t('atoms.related')}</h3>
+                              {connections.map(c => {
+                                const source = c.sourceAtomId === atom.id
+                                const otherId = source ? c.targetAtomId : c.sourceAtomId
+                                return (
+                                  <button type="button" className="conn" key={c.id} onClick={() => openNote(otherId, atom.id)}>
+                                    <LinkIcon size={16} />
+                                    <span className="conn-path">
+                                      <NoteText text={source ? c.targetText : c.sourceText} />
+                                    </span>
+                                    {c.origin === 'MANUAL'
+                                      ? <span className="badge manual">{t('connections.origin.manual')}</span>
+                                      : <span className="badge sim">{t('connections.score', { value: (c.similarity * 100).toFixed(1) + '%' })}</span>}
+                                    <ChevronRightIcon size={16} />
+                                  </button>
+                                )
+                              })}
+                            </>
                           )}
                         </div>
                       )}

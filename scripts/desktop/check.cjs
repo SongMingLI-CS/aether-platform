@@ -24,6 +24,38 @@ async function outbox(page) {
   })
 }
 
+async function checkWindowSizes(app, page) {
+  const saved = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getSize())
+  const change = async (width, height) => {
+    await app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setSize(...size), [width, height])
+    await page.evaluate(async () => {
+      await document.fonts.ready
+      for (let i = 0; i < 5; i++) await new Promise(requestAnimationFrame)
+    })
+  }
+  try {
+    for (const [width, height] of [[760, 560], [900, 600], [901, 620], [1024, 680], [1100, 760]]) {
+      await change(width, height)
+      const layout = await page.evaluate(() => {
+        const buttons = [...document.querySelectorAll('.window-controls .wc')]
+        const bounds = [...document.querySelectorAll('.brand, .header-signals .status, .topbar button:not(.sync-toggle)')]
+          .map(element => element.getBoundingClientRect()).filter(b => b.width).sort((a, b) => a.left - b.left)
+        const usable = buttons.every(b => {
+          const box = b.getBoundingClientRect()
+          const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
+          return box.width >= 34 && box.height >= 30 && top && b.contains(top)
+        })
+        return { width: innerWidth, controls: buttons.length, usable,
+          overflow: document.documentElement.scrollWidth - innerWidth,
+          aligned: bounds.every((b, i) => b.left >= -0.5 && b.right <= innerWidth + .5 &&
+            (!i || bounds[i - 1].right <= b.left + .5)) }
+      })
+      strict(layout.controls === 3 && layout.usable && layout.overflow <= 1 && layout.aligned, JSON.stringify(layout))
+      console.log('PASS desktop title bar', width, layout.width, layout.controls)
+    }
+  } finally { await change(...saved) }
+}
+
 async function verify(file, phase, root, hosted, origin) {
   const local = { ...process.env, AETHER_BACKEND_URL: origin }
   for (const key of ['VITE_DEV_SERVER_URL', 'ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS']) delete local[key]
@@ -74,6 +106,7 @@ async function verify(file, phase, root, hosted, origin) {
       for (const row of initial) await checkNote(row.payload.contentText)
     }
     if (phase === 'upgrade') {
+      await checkWindowSizes(app, page)
       // The lazy graph module must survive packaging. Never capture the live
       // canvas with a document transition, even on clients supporting the API.
       await page.evaluate(() => {
@@ -105,7 +138,7 @@ async function verify(file, phase, root, hosted, origin) {
       await tabs.nth(2).click()
       await page.locator('.graph-view').waitFor()
       await tabs.nth(1).click()
-      await page.locator('main > .panel:not(.graph-view) .toolbar select').waitFor()
+      await page.getByRole('tabpanel').getByRole('combobox', { name: /全部状态|All statuses/i }).waitFor()
       strict.equal(await tabs.nth(1).getAttribute('aria-selected'), 'true')
       await tabs.first().click()
       await box.waitFor()

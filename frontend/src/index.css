@@ -11,29 +11,29 @@
   color-scheme: light;
 
   /* Surfaces & text */
-  --bg: #f4f6fb;
+  --bg: #f6f7fa;
   --bg-elevated: #ffffff;
-  --bg-inset: #edf0f6;
-  --bg-hover: #e4e8f0;
-  --text: #1b2430;
-  --text-muted: #5b6572;
-  --text-faint: #8a94a3;
+  --bg-inset: #f4f5f8;
+  --bg-hover: #ebeef4;
+  --text: #202536;
+  --text-muted: #60697c;
+  --text-faint: #717a8b;
 
   /* Borders */
-  --border: #dfe4ec;
-  --border-strong: #c9d1dc;
+  --border: #e3e6ed;
+  --border-strong: #c9cfda;
 
   /* Accent (default indigo; refined per data-accent below) */
-  --accent: #6366f1;
-  --accent-strong: #4f46e5;
+  --accent: #4558be;
+  --accent-strong: #3548a5;
   --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
   --accent-soft-text: var(--accent);
   --accent-contrast: #ffffff;
 
   /* Status colors */
-  --success: #16a34a;
+  --success: #22725c;
   --success-soft: rgba(22, 163, 74, 0.12);
-  --warning: #d97706;
+  --warning: #995610;
   --warning-soft: rgba(217, 119, 6, 0.14);
   --danger: #dc2626;
   --danger-soft: rgba(220, 38, 38, 0.1);
@@ -47,8 +47,8 @@
 
   /* Radius */
   --radius-sm: 8px;
-  --radius: 12px;
-  --radius-lg: 16px;
+  --radius: 10px;
+  --radius-lg: 12px;
   --radius-pill: 999px;
 
   /* Typography */
@@ -57,7 +57,7 @@
   /* Density */
   --pad-card: 20px;
   --control-pad: 8px 14px;
-  --row-gap: 16px;
+  --row-gap: 14px;
   --item-pad: 14px 0;
 
   /* Motion */
@@ -68,17 +68,20 @@
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  --bg: #0b0f1a;
-  --bg-elevated: #141a28;
-  --bg-inset: #1c2434;
-  --bg-hover: #232c3f;
+  --bg: #14161c;
+  --bg-elevated: #191c23;
+  --bg-inset: #222630;
+  --bg-hover: #2c303b;
   --text: #e7ecf5;
-  --text-muted: #9aa4b5;
-  --text-faint: #6d7788;
+  --text-muted: #adb5c5;
+  --text-faint: #969fb4;
 
-  --border: #273042;
-  --border-strong: #39455e;
+  --border: #303440;
+  --border-strong: #484e60;
 
+  --success: #89d9ba;
+  --warning: #f3c278;
+  --danger: #ff898d;
   --success-soft: rgba(52, 211, 153, 0.16);
   --warning-soft: rgba(245, 158, 11, 0.16);
   --danger-soft: rgba(248, 113, 113, 0.14);
@@ -90,14 +93,14 @@
 }
 
 /* Accent palettes — light */
-:root[data-accent='indigo']  { --accent: #6366f1; --accent-strong: #4f46e5; }
+:root[data-accent='indigo']  { --accent: #4558be; --accent-strong: #3548a5; }
 :root[data-accent='blue']    { --accent: #2563eb; --accent-strong: #1d4ed8; }
 :root[data-accent='sky']     { --accent: #0284c7; --accent-strong: #0369a1; }
 :root[data-accent='cyan']    { --accent: #0891b2; --accent-strong: #0e7490; }
 :root[data-accent='teal']    { --accent: #0d9488; --accent-strong: #0f766e; }
 :root[data-accent='emerald'] { --accent: #10b981; --accent-strong: #059669; }
 :root[data-accent='lime']    { --accent: #65a30d; --accent-strong: #4d7c0f; --accent-contrast: #1a2e05; }
-:root[data-accent='amber']   { --accent: #f59e0b; --accent-strong: #d97706; --accent-contrast: #451a03; }
+:root[data-accent='amber']   { --accent: #f59e0b; --accent-strong: #995610; --accent-contrast: #451a03; }
 :root[data-accent='orange']  { --accent: #f97316; --accent-strong: #ea580c; --accent-contrast: #431407; }
 :root[data-accent='rose']    { --accent: #e11d48; --accent-strong: #be123c; }
 :root[data-accent='pink']    { --accent: #ec4899; --accent-strong: #db2777; }
@@ -122,7 +125,7 @@
 :root[data-theme='dark'][data-accent='slate']   { --accent: #94a3b8; --accent-strong: #cbd5e1; }
 
 /* Dark theme: accents are light, so on-accent text becomes dark for contrast */
-:root[data-theme='dark'] { --accent-contrast: #0b0f1a; }
+:root[data-theme='dark'] { --accent-contrast: #14161c; }
 
 /* Density */
 :root[data-density='compact'] {
@@ -153,11 +156,7 @@ body {
     'Microsoft YaHei',
     sans-serif;
   color: var(--text);
-  background:
-    radial-gradient(700px 320px at 12% -8%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 60%),
-    radial-gradient(900px 420px at 100% 0%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 55%),
-    var(--bg);
-  background-attachment: fixed;
+  background: var(--bg);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   transition: color var(--speed) var(--ease), background-color var(--speed) var(--ease);
@@ -165,11 +164,7 @@ body {
 
 /* Native material (vibrancy/mica): let the OS blur show through the page background. */
 html[data-material] body {
-  background:
-    radial-gradient(700px 320px at 12% -8%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 60%),
-    radial-gradient(900px 420px at 100% 0%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 55%),
-    color-mix(in srgb, var(--bg) 78%, transparent);
-  background-attachment: fixed;
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
 }
 
 ::selection {

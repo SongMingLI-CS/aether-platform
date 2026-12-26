@@ -1,7 +1,8 @@
-import { graphTitle, labelFrame, matchingNotes, shortLabel as truncate, tooltip } from '../graphLayout'
+import { graphTitle, labelFrame, matchingNotes, orientGraph, shortLabel as truncate, tooltip } from '../graphLayout'
 import { useConnectionSelection } from './useConnectionSelection'
 import CatalogueRefresh from './CatalogueRefresh'
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { formats, NoteText } from './NoteText'
 import ForceGraph2D from 'react-force-graph-2d'
 import type { ForceGraphMethods, LinkObject, NodeObject } from 'react-force-graph-2d'
 import { loadGraph, updateConnectionStatus } from '../api'
@@ -110,6 +111,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const fgRef = useRef<ForceGraphMethods<NodeDatum, LinkDatum> | undefined>(undefined)
   const lastClickRef = useRef<{ id: string; ts: number } | null>(null)
+  const orientation = useRef<GraphNode[] | null>(null)
   const cameraRef = useRef<'initial' | 'fit' | 'manual'>('initial')
   const selectedIdRef = useRef<string | null>(null)
   const hoveredIdRef = useRef<string | null>(null)
@@ -217,6 +219,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
     setAtoms([])
     setConnections([])
     cameraRef.current = 'initial'
+    orientation.current = null
     selectedIdRef.current = pendingLocateIdRef.current = hoveredIdRef.current = null
     hoveredLinkIdRef.current = null
     hoveredNeighborsRef.current.clear()
@@ -401,7 +404,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
     ctx.fillStyle = palette.accent
     ctx.fill()
     ctx.lineWidth = 1 / globalScale
-    ctx.strokeStyle = 'rgba(0, 0, 0, 0.18)'
+    ctx.strokeStyle = palette.surface
     ctx.stroke()
 
     // Hide labels when zoomed out to reduce clutter (always show the hovered node's).
@@ -419,12 +422,13 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
         const placement = labels.place(position, globalScale, labelRadius(node), ctx.measureText(label).width, focused)
         if (placement) {
           const { dx, dy, maxWidth } = placement
-          // Knock out only the pixels around the glyphs so a link crossing a title stays legible.
+          // Mask crossing lines under the label without covering neighboring nodes.
           ctx.save()
-          ctx.strokeStyle = palette.surface
-          ctx.lineWidth = 3 / globalScale
-          ctx.lineJoin = 'round'
-          ctx.strokeText(label, x + dx, y + dy, maxWidth)
+          const w = Math.min(ctx.measureText(label).width, maxWidth)
+          ctx.fillStyle = palette.surface
+          ctx.fillRect(x + dx - w / 2 - 2 / globalScale, y + dy - 1 / globalScale,
+            w + 4 / globalScale, 15 / globalScale)
+          ctx.fillStyle = palette.text
           ctx.fillText(label, x + dx, y + dy, maxWidth)
           ctx.restore()
         }
@@ -462,7 +466,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
     const base = link.connection.origin === 'MANUAL' ? palette.accent : palette.textFaint
     if (hoveredLinkIdRef.current === link.connection.id) return base
     const hid = hoveredIdRef.current
-    if (hid == null) return base
+    if (hid == null) return withAlpha(base, 0.54)
     return isLinkToHovered(link) ? base : withAlpha(base, 0.12)
   }
 
@@ -595,7 +599,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
       const node = graphData.nodes.find(n => n.id === id) as NodeDatum | undefined
       if (node && node.x != null && node.y != null) centerAndZoom(node.x, node.y)
     } else if (cameraRef.current !== 'manual') {
-      fgRef.current?.zoomToFit(0, 60)
+      fgRef.current?.zoomToFit(0, 50)
     }
     cameraRef.current = 'manual'
   }
@@ -605,11 +609,17 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
     // until the engine stops, unless the user takes control of the viewport.
     pendingLocateIdRef.current = null
     cameraRef.current = 'fit'
-    fgRef.current?.zoomToFit(0, 60)
+    fgRef.current?.zoomToFit(0, 50)
   }
 
   function onEngineTick() {
-    if (cameraRef.current === 'fit') fgRef.current?.zoomToFit(0, 60)
+    if (cameraRef.current === 'initial' && orientation.current !== graphData.nodes && size.width && size.height) {
+      orientation.current = graphData.nodes
+      orientGraph(graphData.nodes as NodeDatum[], size)
+    }
+    if (cameraRef.current === 'fit' || (cameraRef.current === 'initial' && graphData.nodes.length <= 80)) {
+      fgRef.current?.zoomToFit(0, 50)
+    }
   }
 
   function handleRelayout() {
@@ -618,7 +628,8 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
 
   return (
     <div className="panel graph-view">
-      <div className="card toolbar graph-toolbar">
+      <div className="toolbar graph-toolbar">
+        <h2>{t('app.tab.graph')}</h2>
         <select
           className="graph-filter"
           value={statusFilter}
@@ -767,7 +778,9 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
               linkDirectionalArrowLength={(l: LinkDatum) => (l.connection.origin === 'MANUAL' ? 4 : 3)}
               linkDirectionalArrowRelPos={1}
               linkLabel={(l: LinkDatum) =>
-                tooltip(`${l.connection.sourceText} → ${l.connection.targetText}（${(l.connection.similarity * 100).toFixed(1)}%）`)
+                tooltip([l.connection.sourceText, '↔', l.connection.targetText,
+                  l.connection.origin === 'MANUAL' ? t('connections.reason.manual')
+                    : t('connections.score', { value: (l.connection.similarity * 100).toFixed(1) + '%' })].join(' '))
               }
               onNodeClick={onNodeClick}
               onNodeHover={onNodeHover}
@@ -781,6 +794,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
               onZoom={onZoom}
               onEngineTick={onEngineTick}
               onEngineStop={onEngineStop}
+              warmupTicks={graphData.nodes.length <= 80 ? 36 : 0}
               cooldownTicks={150}
               d3VelocityDecay={0.25}
               autoPauseRedraw={false}
@@ -820,10 +834,10 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
             </header>
             <div className="graph-drawer-body">
               <div className="graph-drawer-meta">
-                <span className="badge type">{drawer.atom.contentType}</span>
+                <span className="badge type">{t(formats[drawer.atom.contentType])}</span>
                 <span className="meta-item mono">v{drawer.atom.version}</span>
               </div>
-              <div className="graph-drawer-content">{drawer.atom.contentText}</div>
+              <div className="graph-drawer-content"><NoteText text={drawer.atom.contentText} /></div>
               <div className="graph-drawer-times">
                 <span className="meta-item">{new Date(drawer.atom.createdAt).toLocaleString()}</span>
                 {drawer.atom.updatedAt !== drawer.atom.createdAt && (
@@ -838,7 +852,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
                 ) : (
                   drawerConnections.map((c) => (
                     <div key={c.id} className="conn">
-                      <span className="badge sim">{(c.similarity * 100).toFixed(1)}%</span>
+                      {c.origin !== 'MANUAL' && <span className="badge sim">{t('connections.score', { value: (c.similarity * 100).toFixed(1) + '%' })}</span>}
                       <span className="conn-path">
                         <strong>{c.sourceAtomId === drawer.atom.id ? c.targetText : c.sourceText}</strong>
                         <span className="arrow">↔</span>
@@ -875,7 +889,7 @@ export default function GraphView({ readOnly }: { readOnly: boolean }) {
               </header>
               <div className="graph-drawer-body">
                 <div className="graph-drawer-meta">
-                  <span className="badge sim">{(drawer.connection.similarity * 100).toFixed(1)}%</span>
+                  {drawer.connection.origin !== 'MANUAL' && <span className="badge sim">{t('connections.score', { value: (drawer.connection.similarity * 100).toFixed(1) + '%' })}</span>}
                   <span className={`badge ${STATUS_CLASS[drawer.connection.status]}`}>
                     {t(STATUS_LABEL_KEY[drawer.connection.status])}
                   </span>

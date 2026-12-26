@@ -369,7 +369,7 @@ export function atomSnapshot(library: Library, offline = false) {
     const drafts = atoms.filter(atom => atom.id < 0)
     const offsets = drafts.map(atom => atom.id).join(',')
     const key = (current.catalogueRevision ?? 'local-' + current.revision) + '/' + offsets
-    return { local, key, atoms, drafts, offsets, complete: !!current.lastSyncAt }
+    return { local, key, revision: current.revision, atoms, drafts, offsets, complete: !!current.lastSyncAt }
   })
 }
 

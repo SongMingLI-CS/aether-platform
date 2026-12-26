@@ -8,7 +8,7 @@ import ShortcutsPanel from './components/ShortcutsPanel'
 import CommandPalette from './components/CommandPalette'
 import SyncStatus from './components/SyncStatus'
 import WindowControls from './components/WindowControls'
-import { GearIcon, MoonIcon, SearchIcon, SparklesIcon, SunIcon } from './components/Icons'
+import { ComposeIcon, GearIcon, KeyboardIcon, LinkIcon, MoonIcon, NetworkIcon, NoteIcon, SearchIcon, SunIcon } from './components/Icons'
 import { useSettings } from './settings'
 import { isMacPlatform } from './platform'
 import { existingIdRestriction, startSync, subscribe } from './sync'
@@ -35,7 +35,8 @@ function fetchGraph(): Promise<GraphModule> {
 }
 
 function loadGraphView() {
-  if (!graphModule && !browserOffline()) {
+  // Only the separate, opt-in offline build ships a cached graph chunk.
+  if (!graphModule && (!browserOffline() || import.meta.env.MODE === 'offline')) {
     graphModule = fetchGraph().catch(error => {
       graphModule = undefined
       graphFailures++
@@ -169,6 +170,7 @@ export default function App() {
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      if (e.isComposing || e.defaultPrevented || document.querySelector('dialog[open]')) return
       const el = e.target as HTMLElement | null
       if (
         el &&
@@ -224,18 +226,28 @@ export default function App() {
     setTab(next)
   }
 
+  function focusEditor() {
+    switchTab('atoms')
+    requestAnimationFrame(() => window.dispatchEvent(new CustomEvent('aether:focus-composer')))
+  }
+
+  const sections = [
+    { id: 'atoms', icon: NoteIcon, label: t('app.tab.atoms') },
+    { id: 'connections', icon: LinkIcon, label: t('app.tab.connections') },
+    { id: 'graph', icon: NetworkIcon, label: t('app.tab.graph') },
+  ] as const
+
   return (
     <>
       <header className="topbar">
         <div className={isDesktop ? (isMac ? 'topbar-inner mac' : 'topbar-inner') : 'topbar-inner browser'}>
           <div className="brand">
-            <div className="logo">
-              <SparklesIcon size={20} />
-            </div>
-            <div className="brand-text">
-              <h1>Aether Platform</h1>
-              <p className="subtitle">{t('app.subtitle')}</p>
-            </div>
+            <svg className="logo" viewBox="0 0 36 36" aria-hidden="true">
+              <rect width="36" height="36" rx="10" fill="currentColor" />
+              <path d="M7 27 17 7h2l10 20h-5L18 14l-6 13z" fill="var(--accent-contrast)" />
+              <circle cx="18" cy="25" r="2.4" fill="var(--accent-contrast)" />
+            </svg>
+            <h1>Aether <span>Platform</span></h1>
           </div>
 
           <div className="header-actions">
@@ -250,10 +262,7 @@ export default function App() {
                         : 'dot bad'
                   }
                 />
-                {state === 'online' ? <>
-                  <span className="status-full">{statusText}</span>
-                  <span className="status-compact" title={statusText}>{t('app.status.connected')}</span>
-                </> : <span>{statusText}</span>}
+                <span title={statusText}>{state === 'online' ? t('app.status.connected') : statusText}</span>
               </div>
               <SyncStatus notice={notice} />
             </div>
@@ -265,6 +274,8 @@ export default function App() {
               aria-label={t('app.quickSearch')}
             >
               <SearchIcon />
+              <span>{t('app.find')}</span>
+              <kbd>{isMac ? '⌘ K' : 'Ctrl K'}</kbd>
             </button>
             <button
               className="icon-btn"
@@ -288,37 +299,45 @@ export default function App() {
       </header>
 
       <main className={tab === 'graph' ? 'app app--graph' : 'app'}>
-        <nav className="tabs" role="tablist">
-          <button
-            role="tab"
-            aria-selected={tab === 'atoms'}
-            className={tab === 'atoms' ? 'tab active' : 'tab'}
-            onClick={() => switchTab('atoms')}
-          >
-            {t('app.tab.atoms')}
+        <aside className="sidebar">
+          <button type="button" className="write-note" onClick={focusEditor}>
+            <ComposeIcon /> {composer.text ? t('app.draft') : t('app.write')}
           </button>
-          <button
-            role="tab"
-            aria-selected={tab === 'connections'}
-            className={tab === 'connections' ? 'tab active' : 'tab'}
-            onClick={() => switchTab('connections')}
-          >
-            {t('app.tab.connections')}
+          <div className="nav-caption">{t('app.workspace')}</div>
+          <nav className="tabs" role="tablist" aria-label={t('app.workspace')}
+            onKeyDown={event => {
+              const keys = ['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown', 'Home', 'End']
+              if (!keys.includes(event.key)) return
+              event.preventDefault()
+              const index = sections.findIndex(item => item.id === tab)
+              const offset = keys.indexOf(event.key) < 2 ? -1 : 1
+              const next = event.key === 'Home' ? 0 : event.key === 'End' ? sections.length - 1
+                : (index + offset + sections.length) % sections.length
+              event.currentTarget.querySelectorAll('button')[next].focus()
+              switchTab(sections[next].id)
+            }}>
+            {sections.map(({ id, label, icon: Icon }) => (
+              <button type="button" key={id} id={'tab-' + id} role="tab"
+                aria-selected={tab === id} aria-controls="workspace" tabIndex={tab === id ? 0 : -1}
+                className={tab === id ? 'tab active' : 'tab'} onClick={() => switchTab(id)}>
+                <Icon />{label}
+              </button>
+            ))}
+          </nav>
+          <button className="keyboard-help" onClick={() => setShortcutsOpen(true)}>
+            <KeyboardIcon /> {t('settings.shortcuts')} <kbd>{isMac ? '⌘ /' : 'Ctrl /'}</kbd>
           </button>
-          <button
-            role="tab"
-            aria-selected={tab === 'graph'}
-            className={tab === 'graph' ? 'tab active' : 'tab'}
-            onClick={() => switchTab('graph')}
-          >
-            {t('app.tab.graph')}
-          </button>
-        </nav>
+        </aside>
 
-        {notice && <p className="error existing-id-notice" role="status">{notice}</p>}
-        {tab === 'atoms'
-          ? <AtomsView readOnly={readOnly} composer={composer} selectedId={selectedId} onBack={() => setSelectedId(undefined)} />
-          : tab === 'connections' ? <ConnectionsView readOnly={readOnly} /> : <GraphPanel readOnly={readOnly} />}
+        <section id="workspace" role="tabpanel" aria-labelledby={'tab-' + tab}>
+
+          {notice && <p className="error existing-id-notice" role="status">{notice}</p>}
+          {tab === 'atoms'
+            ? <AtomsView readOnly={readOnly} composer={composer} selectedId={selectedId}
+                onOpen={setSelectedId} onBack={() => setSelectedId(undefined)} />
+            : tab === 'connections' ? <ConnectionsView readOnly={readOnly} onOpen={id => switchTab('atoms', id)} />
+              : <GraphPanel readOnly={readOnly} />}
+        </section>
       </main>
 
       {settingsOpen && <SettingsPanel onClose={() => setSettingsOpen(false)} />}
@@ -330,10 +349,7 @@ export default function App() {
           onOpenShortcuts={() => setShortcutsOpen(true)}
           onSwitchTab={switchTab}
           onOpenAtom={id => switchTab('atoms', id)}
-          onNewAtom={() => {
-            switchTab('atoms')
-            window.setTimeout(() => window.dispatchEvent(new CustomEvent('aether:focus-composer')), 0)
-          }}
+          onNewAtom={focusEditor}
         />
       )}
     </>
