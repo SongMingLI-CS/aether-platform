@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title data-en="Offline access · Aether Platform">离线重开 · Aether Platform</title>
+  <script src="./theme.js"></script>
+  <style>
+    *{box-sizing:border-box}
+    body{margin:0;background:var(--bg,#f6f7fa);color:#202536;font:16px/1.7 system-ui,"Microsoft YaHei",sans-serif}
+    main{width:min(100%,620px);margin:0 auto;padding:clamp(26px,8vh,90px) clamp(16px,5vw,36px) 40px}
+    header{display:flex;gap:12px;align-items:center;font-weight:680}
+    svg{color:#4558be}
+    h1{font-size:clamp(25px,5vw,34px);letter-spacing:-.025em;line-height:1.3;margin:1.3em 0 .4em}
+    p{margin:.45em 0;color:#4a5671}
+    section{margin:24px 0;padding:22px;background:white;border:1px solid #dce2ed;border-radius:12px}
+    h2{margin:0;font-size:18px}
+    button,a{font:inherit;display:inline-flex;align-items:center;justify-content:center;padding:10px 17px;min-height:46px;border:1px solid transparent;border-radius:10px;color:white;background:#4558be;text-decoration:none;font-weight:600;cursor:pointer}
+    button:disabled{opacity:.6;cursor:progress}
+    :focus-visible{outline:3px solid #4558be;outline-offset:3px}
+    #actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:16px}
+    #remove{background:transparent;border-color:#cbd4e4;color:#495574}
+    [hidden]{display:none}
+    small{display:block;color:#53607b;font-size:14px;margin-top:16px}
+    li+li{margin-top:8px}
+    ol{padding-left:1.6em;color:#43506b;margin-top:10px}
+    @media(max-width:420px){section{padding:17px}#actions>*{width:100%}}
+    [data-theme=dark] body{background:#14161c;color:#e0e5f2}
+    [data-theme=dark] section{background:#191c23;border-color:#303440}
+    [data-theme=dark] :is(p,ol,small,#remove){color:#bcc9e4}
+    [data-theme=dark] #remove{border-color:#627094}
+    [data-theme=dark] :is(button,a){background:#4558be}
+    [data-theme=dark] #remove{background:transparent}
+    [data-theme=dark] svg{color:#6878d8}
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true">
+        <rect width="36" height="36" rx="10" fill="currentColor"/>
+        <path d="M7 27 17 7h2l10 20h-5L18 14l-6 13z" fill="white"/>
+        <circle cx="18" cy="25" r="2.4" fill="white"/>
+      </svg>
+      Aether Platform
+    </header>
+    <h1 data-en="Keep writing offline">断网后，继续写笔记</h1>
+    <p data-en="Save the app and graph on this device. Reopen this page in the same browser when offline.">把网页和图谱组件保存在这台设备上。下次断网时，用同一浏览器打开此页。</p>
+    <section>
+      <h2 id="state" role="status" data-en="Checking this browser…">正在检查浏览器…</h2>
+      <p id="detail" data-en="Use your own device and browser profile.">请在自己的设备上使用，避免与他人共用浏览器配置。</p>
+      <p id="ready" hidden data-en="Open your notes and wait for “Synced” before going offline.">打开笔记后，请先等到顶部显示“本地已同步”。</p>
+      <div id="actions">
+        <button id="enable" hidden data-en="Enable offline access">启用离线重开</button>
+        <a id="open" hidden href="./app.html" data-en="Open notes →">打开笔记 →</a>
+        <button id="remove" hidden data-en="Remove offline files">移除离线网页</button>
+      </div>
+      <small data-en="Removing offline files keeps notes and pending changes. Clearing site data in your browser can delete both.">移除仅清理本入口的网页文件，保留笔记与待同步项。浏览器清除站点数据可能同时清除这些内容。</small>
+    </section>
+    <h2 data-en="Getting started">首次使用</h2>
+    <ol>
+      <li data-en="Enable while online, bookmark this page and sync your notes.">联网启用，收藏此页。进入笔记并完成首次同步。</li>
+      <li data-en="Reopen the bookmark in the same browser. Choose “Save note” and look for a pending note before closing the page.">断网后，在原浏览器里重开书签。写完点“保存笔记”，确认显示待同步再关页。</li>
+      <li data-en="Check sync after reconnecting. Unsubmitted text is lost on reload.">联网后打开笔记核对同步状态。未提交的输入不会自动存档。</li>
+    </ol>
+    <noscript>请在允许 JavaScript 和站点存储的浏览器中打开。</noscript>
+  </main>
+  <script src="./setup.js"></script>
+</body>
+</html>

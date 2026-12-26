@@ -66,3 +66,8 @@ jobs:
           # regression above still exercises the runner's system Chrome directly.
           node scripts/desktop/node_modules/playwright-core/cli.js install --only-shell chromium
           env -u CHROME_BIN node scripts/desktop/check-web.cjs
+      - name: Check optional offline entry with the HTTP server stopped
+        run: |
+          npm run build:offline --prefix frontend
+          env -u CHROME_BIN node scripts/desktop/check-offline.cjs
+          env -u CHROME_BIN node scripts/desktop/check-offline.cjs --origin-down-only
